@@ -4,6 +4,17 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+  # Verify health immediately after production-affecting monitoring changes so
+  # a recovered outage does not remain open only because scheduled runs lag.
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/uptime-monitor.yml'
+      - 'scripts/check_production_health.sh'
+      - 'public/health.php'
+      - 'includes/Database.php'
+      - 'config/config.php'
 
 permissions:
   contents: read
