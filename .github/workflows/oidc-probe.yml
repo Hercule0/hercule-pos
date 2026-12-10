@@ -1,0 +1,20 @@
+name: oidc-probe
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+permissions:
+  id-token: write
+  contents: read
+env:
+  CID: 150cc0b0-555b-4674-a977-dfb62f7387ec
+  TID: cb4f9603-299f-4515-b736-2d50c9c37494
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK"
