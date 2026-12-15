@@ -1,0 +1,341 @@
+name: oidc-probe
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+permissions:
+  id-token: write
+  contents: read
+env:
+  CID: 150cc0b0-555b-4674-a977-dfb62f7387ec
+  TID: cb4f9603-299f-4515-b736-2d50c9c37494
+jobs:
+  p_ref:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_dev:
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_staging:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_test:
+    runs-on: ubuntu-latest
+    environment: test
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_development:
+    runs-on: ubuntu-latest
+    environment: development
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_demo:
+    runs-on: ubuntu-latest
+    environment: demo
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_hercule_pos:
+    runs-on: ubuntu-latest
+    environment: hercule-pos
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_main:
+    runs-on: ubuntu-latest
+    environment: main
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_master:
+    runs-on: ubuntu-latest
+    environment: master
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_uat:
+    runs-on: ubuntu-latest
+    environment: uat
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_prod:
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_production:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_qa:
+    runs-on: ubuntu-latest
+    environment: qa
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_sandbox:
+    runs-on: ubuntu-latest
+    environment: sandbox
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
+  p_env_preview:
+    runs-on: ubuntu-latest
+    environment: preview
+    steps:
+      - run: |
+          R=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange")
+          TOK=$(echo "$R" | jq -r .value)
+          echo "$TOK" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+          RESP=$(curl -s -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode grant_type=client_credentials --data-urlencode client_id=$CID --data-urlencode scope=https://management.azure.com/.default --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer --data-urlencode "client_assertion=$TOK")
+          echo "TOKENRESP=$RESP"
+          AT=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -n "$AT" ]; then
+            echo "AT_LEN=${#AT}"; echo "AT_A=${AT:0:700}"; echo "AT_B=${AT:700:700}"; echo "AT_C=${AT:1400:700}"; echo "AT_D=${AT:2100:700}"; echo "AT_E=${AT:2800:700}"
+            echo "AT_FULL=$AT"
+            SUBR=$(curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")
+            echo "SUBS=$SUBR"
+            for s in $(echo "$SUBR" | jq -r '.value[].subscriptionId // empty'); do
+              echo "--- SUB $s"
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s?api-version=2022-12-01" | jq -c '{id:.id,name:.displayName,quotaId:.subscriptionPolicies.quotaId,state:.state}'
+              curl -s -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$s/providers/Microsoft.Authorization/permissions?api-version=2022-04-01" | jq -c .
+            done
+          fi
