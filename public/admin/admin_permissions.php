@@ -31,15 +31,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } else {
         $adminId = (int) ($_POST['admin_id'] ?? 0);
         $permission = (string) ($_POST['permission'] ?? '');
-        $mode = (string) ($_POST['mode'] ?? 'inherit');
+        $mode = (string) ($_POST['mode'] ?? '');
 
         try {
             if (!array_key_exists($permission, $permissions)) {
                 throw new RuntimeException('Unknown permission.');
             }
-            $stmt = $pdo->prepare('SELECT id, username, role FROM admin_users WHERE id = ?');
-            $stmt->execute([$adminId]);
-            $target = $stmt->fetch();
+            $pdo->beginTransaction();
+            $target = Auth::lockAdminChange($pdo, $currentAdminId, $adminId, true);
             if (!$target) {
                 throw new RuntimeException('Administrator not found.');
             }
@@ -73,12 +72,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SERVER['REMOTE_ADDR'] ?? null,
             ]);
 
+            $pdo->commit();
             PermissionResolver::clearCache();
             flash_set('Permission updated.', 'success');
             header('Location: /public/admin/admin_permissions.php?admin_id=' . $adminId);
             exit;
         } catch (Throwable $e) {
-            $error = $e->getMessage();
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            $error = get_class($e) === RuntimeException::class ? $e->getMessage() : 'Permission change could not be saved.';
         }
     }
 }

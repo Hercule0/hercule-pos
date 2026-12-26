@@ -106,5 +106,78 @@ f495_check('full target seat rejects transition', ($blocked['ok'] ?? true) === f
 $source2Row=$pdo->query("SELECT is_active,device_uuid,store_uuid FROM license_activations WHERE license_id={$source2Id} AND hwid='FIX495-BLOCKED'")->fetch();
 f495_check('failed transition rolls source release back atomically', (int)$source2Row['is_active'] === 1 && strtolower((string)$source2Row['device_uuid']) === $blockedDevice && strtolower((string)$source2Row['store_uuid']) === $source2Store);
 
+// Server-02: replay, identity drift, capacity changes and blocked hardware.
+$pdo->exec('ALTER TABLE license_activations ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0');
+$extra = ['target_license_key'=>$targetKey,'hwid'=>'SEAT-02','store_uuid'=>$targetStore,
+    'device_uuid'=>f495_uuid('f'),'device_role'=>'cashier_terminal','seat_receipt_version'=>1];
+$first = DeviceLicenseTransition::transition($extra);
+f495_check('fresh seat yields a signed receipt field', ($first['seat_created'] ?? null) === true);
+$version = $first['entitlement']['entitlement_version'] ?? 0;
+$again = DeviceLicenseTransition::transition($extra);
+f495_check('replay never creates a second seat', ($again['duplicate'] ?? false) && ($again['seat_created'] ?? null) === false
+    && $version > 0 && $again['entitlement']['entitlement_version'] === $version);
+$drift = array_replace($extra,['device_uuid'=>f495_uuid('d')]);
+$drift['license_key']=$targetKey;
+f495_check('transition preserves active identity', (DeviceLicenseTransition::transition($drift)['status'] ?? '')==='device_identity_mismatch');
+f495_check('activation preserves active identity', (EntitlementV2::activate($drift)['status'] ?? '')==='device_identity_mismatch');
+$pdo->exec("UPDATE licenses SET max_terminals=1 WHERE id={$targetId}");
+$extra['license_key']=$targetKey;
+f495_check('reduced quota retains exact activation', (EntitlementV2::activate($extra)['ok'] ?? false)===true);
+$more = array_replace($extra,['hwid'=>'SEAT-03','device_uuid'=>f495_uuid('e')]);
+f495_check('reduced quota blocks new seats', (DeviceLicenseTransition::transition($more)['status'] ?? '')==='terminal_limit');
+$pdo->exec("UPDATE licenses SET max_terminals=3 WHERE id={$targetId}");
+f495_check('upgraded quota admits one extra terminal', (DeviceLicenseTransition::transition($more)['seat_created'] ?? false)===true);
+$pdo->exec("UPDATE license_activations SET is_blocked=1 WHERE hwid='SEAT-02'");
+f495_check('blocked device cannot retry a transition', (DeviceLicenseTransition::transition($extra)['status'] ?? '')==='device_blocked');
+f495_check('blocked device cannot validate', (EntitlementV2::validate($extra)['status'] ?? '')==='device_blocked');
+
+// Server-03: same-hardware reinstall, lost reply, collision and stale replay.
+$swap = ['license_key'=>$targetKey,'requester_hwid'=>'FIX495-MANAGER','expected_store_uuid'=>$targetStore,
+    'old_device_uuid'=>$more['device_uuid'],'new_device_uuid'=>f495_uuid('d'),
+    'new_hwid'=>'SEAT-03','device_role'=>'cashier_terminal'];
+$wrongStore=EntitlementV2::replaceDevice(array_replace($swap,['expected_store_uuid'=>$sourceStore]));
+f495_check('wrong store cannot retire cashier', ($wrongStore['status'] ?? '')==='replacement_identity_mismatch');
+$used=EntitlementV2::replaceDevice(array_replace($swap,['new_hwid'=>'FIX495-HWID']));
+f495_check('busy hardware does not retire old device', ($used['status'] ?? '')==='replacement_identity_conflict');
+$done=EntitlementV2::replaceDevice($swap);
+f495_check('same hardware uses new UUID without another seat', ($done['ok'] ?? false) && $done['device_role']==='cashier_terminal' && !$done['duplicate']);
+$again=EntitlementV2::replaceDevice($swap);
+f495_check('lost response retry binds both devices', ($again['duplicate'] ?? false)
+    && $again['transition_id']===$done['transition_id']
+    && $again['entitlement']['entitlement_version']===$done['entitlement']['entitlement_version']);
+$stale=EntitlementV2::replaceDevice(array_replace($swap,['new_device_uuid'=>f495_uuid('1'),'new_hwid'=>'OTHER']));
+f495_check('retired device cannot mint a second successor', ($stale['status'] ?? '')==='replacement_history_mismatch');
+$oldCheck=EntitlementV2::validate($more);
+f495_check('old identity fails validation', ($oldCheck['ok'] ?? true)===false);
+$nextCheck=EntitlementV2::validate(array_replace($more,['device_uuid'=>$swap['new_device_uuid']]));
+f495_check('only the successor validates', ($nextCheck['ok'] ?? false)===true);
+
+// Server-05: crash between legacy binding and last-seen update.
+$legacy = ['license_key'=>$targetKey,'hwid'=>'OLD-V1','store_uuid'=>$targetStore,'device_uuid'=>f495_uuid('0')];
+$pdo->prepare('INSERT INTO license_activations (license_id,hwid) VALUES (?,?)')->execute([$targetId,'OLD-V1']);
+$pdo->exec("CREATE TRIGGER fail_seen BEFORE UPDATE OF last_seen_at ON license_activations
+    WHEN OLD.hwid='OLD-V1' BEGIN SELECT RAISE(ABORT,'forced_seen_failure'); END");
+$aborted = false;
+try {
+    EntitlementV2::validate($legacy);
+} catch (PDOException $error) {
+    $aborted = str_contains($error->getMessage(), 'forced_seen_failure');
+}
+$readLegacy = static function() use ($pdo) {
+    return $pdo->query("SELECT * FROM license_activations WHERE hwid='OLD-V1'")->fetch();
+};
+$after = $readLegacy();
+f495_check('failed validation rolls back entire binding', $aborted && !$pdo->inTransaction()
+    && $after['device_uuid']===null && $after['store_uuid']===null && $after['paired_at']===null);
+$pdo->exec('DROP TRIGGER fail_seen');
+f495_check('retry binds the original row', (EntitlementV2::validate($legacy)['ok'] ?? false)
+    && $readLegacy()['id']===$after['id']);
+$other = array_replace($legacy,['device_uuid'=>f495_uuid('9')]);
+f495_check('second UUID cannot take over binding', (EntitlementV2::validate($other)['status'] ?? '')==='device_identity_mismatch'
+    && !$pdo->inTransaction() && $readLegacy()['device_uuid']===$legacy['device_uuid']);
+$pdo->prepare("UPDATE license_activations SET store_uuid=? WHERE hwid='OLD-V1'")->execute([$sourceStore]);
+f495_check('mismatched activation store fails closed', (EntitlementV2::validate($legacy)['status'] ?? '')==='store_mismatch'
+    && !$pdo->inTransaction() && $readLegacy()['store_uuid']===$sourceStore);
+
 if ($failures) { fwrite(STDERR, 'Fix495 failures: '.implode(', ', $failures)."\n"); exit(1); }
 echo "PASS Fix495 device license transition — atomic move, idempotent retry, rollback-on-seat-limit=true\n";

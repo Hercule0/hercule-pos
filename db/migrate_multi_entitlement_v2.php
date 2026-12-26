@@ -13,6 +13,12 @@ if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'mysql') {
     return;
 }
 
+// MySQL DDL commits implicitly, so serialize migration runners for this database.
+$migrationLock = 'hercule-v2-' . substr(hash('sha256', (string)$pdo->query('SELECT DATABASE()')->fetchColumn()), 0, 40);
+$acquire = $pdo->prepare('SELECT GET_LOCK(?, 30)');
+$acquire->execute([$migrationLock]);
+if ((int)$acquire->fetchColumn() !== 1) throw new RuntimeException('Entitlement migration busy.');
+try {
 $columnExists = static function (string $table, string $column) use ($pdo): bool {
     $stmt = $pdo->prepare(
         'SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
@@ -35,7 +41,7 @@ $indexExists = static function (string $table, string $index) use ($pdo): bool {
 // indistinguishable from an already-configured v2 database.
 $maxTerminalsWasMissing = !$columnExists('licenses', 'max_terminals');
 $multiCashierWasMissing = !$columnExists('licenses', 'multi_cashier');
-$featuresWasMissing = !$columnExists('licenses', 'features_json');
+
 
 $licenseColumns = [
     'license_uuid' => 'VARCHAR(36) NULL',
@@ -49,7 +55,10 @@ $licenseColumns = [
 ];
 foreach ($licenseColumns as $name => $definition) {
     if (!$columnExists('licenses', $name)) {
-        $pdo->exec("ALTER TABLE licenses ADD COLUMN {$name} {$definition}");
+        // NULL marks an unprocessed legacy row even after a crash and restart.
+        $staged = ['max_terminals'=>'INT UNSIGNED', 'multi_cashier'=>'TINYINT(1)'];
+        $initial = isset($staged[$name]) ? $staged[$name] . " NULL DEFAULT NULL COMMENT 'hercule_v2_pending'" : $definition;
+        $pdo->exec("ALTER TABLE licenses ADD COLUMN {$name} {$initial}");
         echo "COLUMN - licenses.{$name} added\n";
     }
 }
@@ -80,22 +89,21 @@ $pdo->exec("UPDATE licenses SET license_uuid = UUID() WHERE license_uuid IS NULL
 // Legacy max_activations already represented the customer's purchased device
 // capacity. Preserve it exactly on the FIRST v2 migration instead of silently
 // collapsing every old license to the new column's DEFAULT 1.
-if ($maxTerminalsWasMissing) {
-    $pdo->exec('UPDATE licenses SET max_terminals = GREATEST(1, max_activations)');
+$pending = static function(string $name) use ($pdo): bool {
+    $q = $pdo->prepare("SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+        AND TABLE_NAME='licenses' AND COLUMN_NAME=? AND COLUMN_COMMENT='hercule_v2_pending'");
+    $q->execute([$name]);
+    return (int)$q->fetchColumn() === 1;
+};
+if ($maxTerminalsWasMissing || $pending('max_terminals')) {
+    $pdo->exec('UPDATE licenses SET max_terminals = GREATEST(1, max_activations) WHERE max_terminals IS NULL');
+    $pdo->exec("ALTER TABLE licenses MODIFY COLUMN max_terminals INT UNSIGNED NOT NULL DEFAULT 1 COMMENT ''");
 }
-if ($multiCashierWasMissing) {
-    $pdo->exec('UPDATE licenses SET multi_cashier = CASE WHEN max_activations > 1 THEN 1 ELSE 0 END');
+if ($multiCashierWasMissing || $pending('multi_cashier')) {
+    $pdo->exec('UPDATE licenses SET multi_cashier = CASE WHEN max_activations > 1 THEN 1 ELSE 0 END WHERE multi_cashier IS NULL');
+    $pdo->exec("ALTER TABLE licenses MODIFY COLUMN multi_cashier TINYINT(1) NOT NULL DEFAULT 0 COMMENT ''");
 }
-if ($featuresWasMissing) {
-    $pdo->exec(
-        "UPDATE licenses
-         SET features_json = CASE
-             WHEN multi_cashier = 1 THEN '{\"multi_cashier\":true,\"offline_sale\":true}'
-             ELSE '{\"multi_cashier\":false,\"offline_sale\":true}'
-         END"
-    );
-} else {
-    $pdo->exec(
+$pdo->exec(
         "UPDATE licenses
          SET features_json = CASE
              WHEN multi_cashier = 1 THEN '{\"multi_cashier\":true,\"offline_sale\":true}'
@@ -103,7 +111,6 @@ if ($featuresWasMissing) {
          END
          WHERE features_json IS NULL OR features_json = ''"
     );
-}
 $pdo->exec('UPDATE licenses SET offline_valid_until = expires_at WHERE offline_valid_until IS NULL AND expires_at IS NOT NULL');
 
 if (!$indexExists('licenses', 'uq_licenses_license_uuid')) {
@@ -153,3 +160,8 @@ $pdo->exec(
 echo "TRIGGER - trg_licenses_entitlement_v2_bu installed/refreshed\n";
 
 echo "Multi entitlement v2 migration complete.\n";
+
+} finally {
+    $releaseMigrationLock = $pdo->prepare('SELECT RELEASE_LOCK(?)');
+    $releaseMigrationLock->execute([$migrationLock]);
+}

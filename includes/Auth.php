@@ -547,6 +547,27 @@ final class Auth
         return AuthPermissionBridge::resolve(self::currentUserId(), $permission, $roleDefault, $role);
     }
 
+    // Both admin editors lock the actor and subject before checking delegated rights.
+    public static function lockAdminChange(PDO $pdo, int $actorId, int $targetId, bool $ownerOnly = false): ?array
+    {
+        if (!$pdo->inTransaction() || $actorId < 1 || $actorId !== self::currentUserId()) {
+            throw new RuntimeException('Administrator authorization required.');
+        }
+        $sql = 'SELECT id, username, role, is_active, must_change_password FROM admin_users WHERE id IN (?, ?) ORDER BY id';
+        $stmt = $pdo->prepare($sql . ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite' ? '' : ' FOR UPDATE'));
+        $stmt->execute([$actorId, $targetId]);
+        $rows = array_column($stmt->fetchAll(PDO::FETCH_ASSOC), null, 'id');
+        $actor = $rows[$actorId] ?? null;
+        $target = $rows[$targetId] ?? null;
+        PermissionResolver::clearCache();
+        if (!$actor || !(int) $actor['is_active'] || (int) $actor['must_change_password']
+            || $actor['role'] !== self::currentRole()
+            || ($actor['role'] !== 'owner' && ($ownerOnly || ($target['role'] ?? '') === 'owner' || !self::can('admins.manage')))) {
+            throw new RuntimeException('Administrator access changed or insufficient. Refresh and try again.');
+        }
+        return $target;
+    }
+
     public static function requirePermission(string $permission): void
     {
         self::require();

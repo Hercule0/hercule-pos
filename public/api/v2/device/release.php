@@ -25,11 +25,17 @@ try {
         v2_signed_response($auth);
     }
 
-    $result = EntitlementV2::withSeatLock($licenseKey, static function () use ($licenseKey, $requesterHwid, $targetDeviceUuid): array {
+    $expectedLicense = $input['expected_license_uuid'] ?? null;
+    $expectedVersion = array_key_exists('expected_seat_version', $input) ? $input['expected_seat_version'] : null;
+    if (array_key_exists('expected_seat_version', $input) && (!is_int($expectedVersion) || $expectedVersion < 1)) {
+        throw new InvalidArgumentException('Invalid seat version.');
+    }
+    $result = EntitlementV2::withSeatLock($licenseKey, static function () use ($licenseKey, $requesterHwid, $targetDeviceUuid, $expectedVersion, $expectedLicense): array {
         $pdo = Database::pdo();
         $pdo->beginTransaction();
         try {
-            $licenseStmt = $pdo->prepare('SELECT * FROM licenses WHERE license_key = ? LIMIT 1');
+            $lock = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' FOR UPDATE' : '';
+            $licenseStmt = $pdo->prepare('SELECT * FROM licenses WHERE license_key = ? LIMIT 1' . $lock);
             $licenseStmt->execute([$licenseKey]);
             $license = $licenseStmt->fetch();
             if (!$license) {
@@ -71,6 +77,12 @@ try {
                 return ['ok' => false, 'status' => 'device_revoked', 'error' => 'This device has been permanently revoked.'];
             }
 
+            if ($expectedVersion !== null && (!is_string($expectedLicense)
+                || !hash_equals((string) $license['license_uuid'], $expectedLicense)
+                || (int) $license['entitlement_version'] !== $expectedVersion)) {
+                $pdo->rollBack();
+                return ['ok' => false, 'status' => 'seat_version_mismatch', 'error' => 'Seat state changed. Review before releasing.'];
+            }
             if ((int) $target['is_active'] === 1) {
                 $pdo->prepare(
                     'UPDATE license_activations

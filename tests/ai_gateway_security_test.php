@@ -75,4 +75,54 @@ if (str_contains($chat, 'ai_call_gemini(')
     $fail('legacy AI endpoint can still call an upstream provider');
 }
 
+// Isolated ledger. Never read or change a deployed budget.
+$dir = sys_get_temp_dir().'/quota-test-'.bin2hex(random_bytes(12));
+if (!mkdir($dir, 0700)) $fail('test directory');
+function ai_env(string $key, string $default = ''): string {
+    global $dir;
+    return $key === 'HERCULE_AI_QUOTA_DIR' ? $dir : $default;
+}
+require_once $root.'/public/api/quota_manager.php';
+try {
+    $first = ai_quota_reserve_request('test', 'understand', 'fast');
+    $second = ai_quota_reserve_request('test', 'understand', 'fast');
+    if (!$first['ok'] || !$second['ok']) $fail('request reservation');
+    ai_quota_release_request($first, false);
+    ai_quota_release_request($first, false);
+    ai_quota_release_request($second, true, 11);
+    ai_quota_release_request($second, true, 11);
+    $global = ai_quota_state_snapshot()['global'];
+    if ($global['requests'] !== 1 || $global['estimated_tokens'] !== 11) $fail('duplicate settlement');
+    $one = ai_quota_provider_reserve_attempt('gemini', 'fast', 10);
+    $two = ai_quota_provider_reserve_attempt('gemini', 'fast', 20);
+    ai_quota_provider_refund_attempt($one);
+    ai_quota_provider_refund_attempt($one);
+    if (ai_quota_provider_snapshot()['gemini']['estimated_tokens'] !== 20) $fail('duplicate refund');
+    $nested = ai_quota_singleflight('key', static function () {
+        return [ai_quota_singleflight('key', static fn() => ['wrong']),
+                ai_quota_singleflight('other', static fn() => ['ok'])];
+    });
+    if ($nested !== [null, ['ok']]) $fail('flight isolation');
+    $receipt = ai_quota_reserve_request('test','understand','fast','key','a');
+    if (!$receipt['ok']) $fail('initial receipt');
+    $repeat = ai_quota_reserve_request('test','understand','fast','key','a');
+    if ($repeat['code'] !== 'AI_REQUEST_ALREADY_RESERVED') $fail('pending replay');
+    ai_quota_release_request($receipt,true);
+    if (!ai_quota_reserve_request('test','understand','fast','key','a',true)['ok']) $fail('cached replay');
+    if (ai_quota_reserve_request('test','understand','fast','key','b',true)['code'] !== 'AI_REQUEST_ID_CONFLICT') $fail('changed prompt');
+    if (ai_quota_reserve_request('test','understand','fast','key','a')['code'] !== 'AI_REQUEST_ALREADY_RESERVED') $fail('evicted replay');
+    if (ai_quota_state_snapshot()['global']['requests'] !== 2) $fail('replay charged twice');
+    $path = ai_quota_state_file();
+    file_put_contents($path, '{');
+    try {
+        ai_quota_state_snapshot();
+        $fail('invalid ledger accepted');
+    } catch (AiQuotaStorageError $e) {
+        if (file_get_contents($path) !== '{') $fail('invalid ledger overwritten');
+    }
+} finally {
+    foreach (glob($dir.'/*') ?: [] as $file) unlink($file);
+    rmdir($dir);
+}
+
 echo "PASS AI gateway security + privacy hardening\n";

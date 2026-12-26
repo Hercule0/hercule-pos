@@ -108,15 +108,39 @@ function ai_call_provider(string $provider, string $prompt, int $maxTokens, stri
     return ['skip'=>true];
 }
 function ai_providers(string $prompt, int $maxTokens, array $route = []): array {
+    $license = trim((string)($route['license_hash'] ?? ''));
+    $mode = strtolower(trim((string)($route['mode'] ?? 'synthesize')));
+    try {
+        $result = ai_quota_singleflight(ai_quota_cache_path($license, $mode, $prompt),
+            static fn() => ai_providers_locked($prompt, $maxTokens, $route));
+    } catch (AiQuotaStorageError $e) {
+        ai_json(['ok'=>false,'code'=>'AI_QUOTA_STORAGE_UNAVAILABLE','error'=>'خدمة الذكاء السحابي غير متاحة مؤقتاً.'], 503);
+    }
+    if (in_array($result['code'] ?? '', ['AI_REQUEST_ID_CONFLICT','AI_REQUEST_ALREADY_RESERVED'], true)) ai_json($result,409);
+    if ($result === null) {
+        header('Retry-After: 3');
+        ai_json(['ok'=>false,'code'=>'AI_REQUEST_IN_PROGRESS','error'=>'الطلب قيد المعالجة حالياً.'], 429);
+    }
+    return $result;
+}
+
+function ai_providers_locked(string $prompt, int $maxTokens, array $route = []): array {
     $errors = [];
     $requestedTier = ai_model_router_tier((string)($route['tier'] ?? 'standard'));
     $mode = strtolower(trim((string)($route['mode'] ?? 'synthesize')));
     $licenseHash = trim((string)($route['license_hash'] ?? ''));
 
-    // Fix 277: a privacy-safe per-license response cache is checked before any quota reservation/provider call.
-    if ($licenseHash !== '') {
-        $cached = ai_quota_cache_get($licenseHash, $mode, $prompt);
-        if (is_array($cached) && is_array($cached['json'] ?? null)) {
+    $key = (string)($route['receipt'] ?? '');
+    $fingerprint = hash('sha256', $mode.'|'.$prompt);
+    $cached = $licenseHash !== '' ? ai_quota_cache_get($licenseHash, $mode, $prompt) : null;
+    $hit = is_array($cached) && is_array($cached['json'] ?? null);
+    $reservation = $licenseHash !== ''
+        ? ai_quota_reserve_request($licenseHash, $mode, $requestedTier, $key, $fingerprint, $hit)
+        : ['ok'=>true,'effective_tier'=>$requestedTier,'requested_tier'=>$requestedTier,'mode'=>'normal','units'=>0];
+    if (in_array($reservation['code'] ?? '', ['AI_REQUEST_ID_CONFLICT','AI_REQUEST_ALREADY_RESERVED'], true)) {
+        return ['ok'=>false,'code'=>$reservation['code'],'error'=>'تعذّر استرجاع جواب الطلب السابق.'];
+    }
+    if ($hit) {
             return [
                 'ok'=>true,
                 'provider'=>'cache', // internal only
@@ -128,12 +152,7 @@ function ai_providers(string $prompt, int $maxTokens, array $route = []): array 
                 'service_mode'=>'cached',
                 'json'=>$cached['json'],
             ];
-        }
     }
-
-    $reservation = $licenseHash !== ''
-        ? ai_quota_reserve_request($licenseHash, $mode, $requestedTier)
-        : ['ok'=>true,'effective_tier'=>$requestedTier,'requested_tier'=>$requestedTier,'mode'=>'normal','units'=>0];
     if (empty($reservation['ok'])) {
         return [
             'ok'=>false,
@@ -530,6 +549,12 @@ if (DeviceManager::isBlocked($licenseKey,$hwid)) ai_json(['ok'=>false,'code'=>'D
 $validation = License::validate($licenseKey,$hwid,client_ip());
 if (!($validation['ok'] ?? false)) ai_json(['ok'=>false,'code'=>'LICENSE_INVALID'],403);
 $licenseHash = ai_quota_license_hash($licenseKey);
+$requestId = $body['request_id'] ?? '';
+if (!is_string($requestId) || ($requestId !== '' && !preg_match('/^[a-f0-9]{32}$/D', $requestId))) {
+    ai_json(['ok'=>false,'code'=>'AI_INVALID_REQUEST_ID'],400);
+}
+$requestKey = $requestId === '' ? '' : hash('sha256', $licenseHash.'|'.hash('sha256', $hwid).'|'.$requestId);
+header('X-Hercule-AI-Receipts: 1');
 $perLicense = max(1,(int)ai_env('HERCULE_AI_PER_LICENSE_RPM','12'));
 $global = max($perLicense,(int)ai_env('HERCULE_AI_GLOBAL_RPM','30'));
 $bucket = 'lic:'.substr(hash('sha256',$licenseKey),0,40);
@@ -546,7 +571,7 @@ function ai_repair_answer_language(array $answer, string $question, string $lice
     $safe = json_encode($answer, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     if (!is_string($safe) || $safe === '') return $answer;
     $prompt = "Rewrite the following Hercule response into natural Iraqi Arabic only. Preserve every number and fact exactly; add no new facts. Do not mention provider/model/tool/intent/report identifiers or Evidence IDs. Recommendations must be genuine business recommendations only. followups must be 1-4 short questions/requests written as things the USER can ask next. Return the same JSON object shape only.\nResponse: ".ai_cut($safe,9000);
-    $res = ai_providers($prompt,700,['tier'=>'fast','mode'=>'language_repair','license_hash'=>$licenseHash]);
+    $res = ai_providers($prompt,700,['tier'=>'fast','mode'=>'language_repair','license_hash'=>$licenseHash,'receipt'=>$requestKey]);
     if (!($res['ok'] ?? false) || !is_array($res['json'] ?? null)) return $answer;
     $repaired = ai_sanitize_answer_payload(ai_answer_object($res['json']));
     $repaired = ai_apply_user_facing_policy($repaired);
@@ -567,7 +592,7 @@ if ($mode === 'understand') {
         ."For compound analytical questions, also return analytical_query. It is a SAFE semantic frame only; NEVER SQL. Allowed analytical dimensions: none, category, product, customer, supplier, cashier, payment_method, day, hour. Allowed comparison_mode: none, previous_equal_period, previous_month, previous_year. Allowed ranking: none, desc, asc, growth, decline. Conditions operators: lt_previous, gt_previous, lt, gt, lte, gte. Example 'شنو أكثر فئة باعت هذا الشهر بس ربحها أقل من الشهر الماضي؟' => primary_metric=sales, secondary_metrics=[profit], dimension=category, date_range=this_month, comparison_mode=previous_month, ranking=desc, ranking_metric=sales, condition profit lt_previous.\n"
         ."Return exactly: {\"operation\":\"...\",\"metric\":\"...\",\"time_scope\":\"...\",\"horizon_days\":null,\"entity_type\":\"none|product|customer|supplier|category|cashier\",\"entity_query\":\"\",\"dimension\":\"none|category|product|customer|supplier|cashier|payment_method|day|hour\",\"comparison_mode\":\"none|previous_equal_period|previous_month|previous_year\",\"analytical_query\":{\"primary_metric\":\"sales\",\"secondary_metrics\":[],\"dimension\":\"none\",\"date_range\":\"this_month\",\"comparison_mode\":\"none\",\"ranking\":\"none\",\"ranking_metric\":\"sales\",\"limit\":10,\"conditions\":[],\"filters\":{},\"confidence\":0.0},\"needs_store_data\":true,\"confidence\":0.0,\"ambiguity\":\"\"}.\n"
         ."Question: ".$question;
-    $res = ai_providers($prompt,420,['tier'=>'fast','mode'=>'understand','license_hash'=>$licenseHash]);
+    $res = ai_providers($prompt,420,['tier'=>'fast','mode'=>'understand','license_hash'=>$licenseHash,'receipt'=>$requestKey]);
     if (!$res['ok']) {
         if (str_starts_with((string)($res['code'] ?? ''), 'AI_FAIR_USE_')) ai_json(['ok'=>false,'code'=>(string)$res['code'],'service_mode'=>(string)($res['service_mode'] ?? 'local_only'),'error'=>'تم الحفاظ على الحصة اليومية للذكاء. سيكمل Hercule بالفهم المحلي حالياً.'],429);
         ai_log_provider_failure('ai_agent_understand_providers_unavailable', $res['errors'] ?? []);
@@ -620,7 +645,7 @@ if ($mode === 'plan') {
         ."- 'شلون أفعل درج النقد' => help_search.\n"
         ."Context: ".ai_prompt_json($context,14000)."\nQuestion: ".$question
         ."\nThe followups field is OPTIONAL. If used, it must contain only 1-4 short next QUESTIONS/REQUESTS the user could send, never advice, conclusions, instructions, or parts of the answer.\nReturn JSON only. Either {\"kind\":\"answer\",\"answer\":{\"answer\":\"useful complete answer\",\"key_points\":[],\"recommendations\":[],\"confidence\":\"high|medium|low\",\"followups\":[],\"navigation\":[]},\"tool_calls\":[]} OR {\"kind\":\"tools\",\"goal\":\"...\",\"tool_calls\":[{\"tool\":\"report\",\"intent\":\"sales_summary\",...}]}. Never return an empty answer.";
-    $res = ai_providers($prompt,1000,['tier'=>$modelRoute['tier'],'mode'=>'plan','license_hash'=>$licenseHash]);
+    $res = ai_providers($prompt,1000,['tier'=>$modelRoute['tier'],'mode'=>'plan','license_hash'=>$licenseHash,'receipt'=>$requestKey]);
     if (!$res['ok']) {
         if (str_starts_with((string)($res['code'] ?? ''), 'AI_FAIR_USE_')) {
             ai_json(['ok'=>false,'code'=>(string)$res['code'],'service_mode'=>(string)($res['service_mode'] ?? 'local_only'),'error'=>'تم الحفاظ على الحصة اليومية للذكاء. سيكمل Hercule بالتحليل المحلي حالياً.'],429);
@@ -649,7 +674,7 @@ $modelRoute = ai_model_router_classify('synthesize', $question, $context, $tools
 $prompt = "You are the Hercule POS smart assistant. Use ONLY supplied privacy-preserving aggregate evidence for store-specific facts. The client forwards no raw invoice/customer rows; do not ask for or infer missing identities. Never invent numbers, causes, product names, customer names, or settings state. Forecasts are probabilistic: mention confidence/range and never guarantee. App-help must follow supplied help steps/settings. If some tools failed, clearly say what could not be read and still use the successful evidence. Answer in the user's language; use natural Iraqi Arabic when the user uses Iraqi Arabic. Product facts: the software maker name is Hercule, maker phone is 07802699479, maker email is 11mosta22@gmail.com. All monetary values in Hercule POS are Iraqi dinar only (IQD / د.ع / الدينار العراقي). Never label Hercule amounts as riyal, Saudi riyal, or SAR.\n"
     ."The followups field is OPTIONAL. If used, it must contain only 1-4 short next QUESTIONS/REQUESTS the user could send, never advice, conclusions, instructions, or parts of the answer.\nReturn JSON only: {\"answer\":\"complete useful answer\",\"key_points\":[],\"recommendations\":[],\"confidence\":\"high|medium|low\",\"followups\":[],\"navigation\":[{\"view\":\"dashboard|sell|shifts|inventory|customers|expenses|reports|ask|settings|invoices|promotions|purchasing\",\"label\":\"...\"}],\"caveat\":\"\"}. Never return an empty answer.\n"
     ."Question: ".$question."\nPlan: ".ai_prompt_json($plan,5000)."\nTool results: ".ai_prompt_json($tools,24000)."\nContext: ".ai_prompt_json($context,7000);
-$res = ai_providers($prompt,1400,['tier'=>$modelRoute['tier'],'mode'=>'synthesize','license_hash'=>$licenseHash]);
+$res = ai_providers($prompt,1400,['tier'=>$modelRoute['tier'],'mode'=>'synthesize','license_hash'=>$licenseHash,'receipt'=>$requestKey]);
 if (!$res['ok']) {
     if (str_starts_with((string)($res['code'] ?? ''), 'AI_FAIR_USE_')) {
         ai_json(['ok'=>false,'code'=>(string)$res['code'],'service_mode'=>(string)($res['service_mode'] ?? 'local_only'),'error'=>'تم الحفاظ على الحصة اليومية للذكاء. سيكمل Hercule بالتحليل المحلي حالياً.'],429);

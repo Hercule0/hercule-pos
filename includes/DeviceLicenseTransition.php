@@ -25,6 +25,7 @@ final class DeviceLicenseTransition
         $storeUuid = self::requiredUuid($request, 'store_uuid');
         $deviceUuid = self::requiredUuid($request, 'device_uuid');
         $role = self::normalizeRole((string) ($request['device_role'] ?? 'cashier_terminal'));
+        $seatReceipt = ($request['seat_receipt_version'] ?? null) === 1;
         $appVersion = self::optionalString($request, 'app_version', 50);
         $countsAsTerminal = self::roleCountsAsTerminal($role);
         $transitionId = substr(hash(
@@ -43,7 +44,7 @@ final class DeviceLicenseTransition
 
         return self::withSeatLocks($keys, function () use (
             $targetKey, $sourceKey, $hwid, $storeUuid, $deviceUuid, $role,
-            $appVersion, $countsAsTerminal, $ip, $transitionId
+            $appVersion, $countsAsTerminal, $ip, $transitionId, $seatReceipt
         ): array {
             $pdo = Database::pdo();
             $pdo->beginTransaction();
@@ -62,11 +63,24 @@ final class DeviceLicenseTransition
                 if ($sourceKey !== null) {
                     $source = self::findLicenseForUpdate($sourceKey);
                     if (!$source) { $pdo->rollBack(); return self::failure('source_invalid', 'Source license key is invalid.'); }
+                    if ((int) $source['id'] === (int) $target['id']) {
+                        $pdo->rollBack();
+                        return self::failure('source_invalid', 'Source and target resolve to the same license.');
+                    }
                 }
 
                 $targetStmt = $pdo->prepare('SELECT * FROM license_activations WHERE license_id = ? AND hwid = ? LIMIT 1');
                 $targetStmt->execute([(int) $target['id'], $hwid]);
                 $targetActivation = $targetStmt->fetch() ?: null;
+                if (!empty($targetActivation['is_blocked'])) {
+                    $pdo->rollBack();
+                    return self::failure('device_blocked', 'Device is blocked.');
+                }
+                if ($targetActivation && (int) $targetActivation['is_active'] === 1 && !empty($targetActivation['device_uuid'])
+                    && !hash_equals(strtolower((string) $targetActivation['device_uuid']), strtolower($deviceUuid))) {
+                    $pdo->rollBack();
+                    return self::failure('device_identity_mismatch', 'Use device replacement to change an active identity.');
+                }
                 if ($targetActivation && !empty($targetActivation['revoked_at'])) {
                     $pdo->rollBack();
                     return self::failure('device_revoked', 'This device was permanently revoked on the target license.');
@@ -77,6 +91,10 @@ final class DeviceLicenseTransition
                     $sourceStmt = $pdo->prepare('SELECT * FROM license_activations WHERE license_id = ? AND hwid = ? LIMIT 1');
                     $sourceStmt->execute([(int) $source['id'], $hwid]);
                     $sourceActivation = $sourceStmt->fetch() ?: null;
+                    if (!empty($sourceActivation['is_blocked'])) {
+                        $pdo->rollBack();
+                        return self::failure('device_blocked', 'Source device is blocked.');
+                    }
                     if ($sourceActivation && !empty($sourceActivation['revoked_at'])) {
                         $pdo->rollBack();
                         return self::failure('source_device_revoked', 'This device was permanently revoked on the source license.');
@@ -189,6 +207,7 @@ final class DeviceLicenseTransition
                     'source_released' => $sourceReleased,
                     'duplicate' => $duplicate,
                     'transition_id' => $transitionId,
+                    'seat_created' => $seatReceipt ? (!$source && (!$targetActivation || !(int) $targetActivation['is_active'])) : null,
                     'entitlement' => EntitlementV2::entitlementByKey($targetKey),
                 ];
             } catch (Throwable $e) {

@@ -149,13 +149,27 @@ final class EntitlementV2
                 );
                 $existingStmt->execute([(int) $license['id'], $hwid]);
                 $activation = $existingStmt->fetch();
+                if (!empty($activation['is_blocked'])) {
+                    $pdo->rollBack();
+                    return self::failure('device_blocked', 'Device is blocked.');
+                }
+                if ($activation && (int) $activation['is_active'] === 1 && !empty($activation['device_uuid'])
+                    && !hash_equals(strtolower((string) $activation['device_uuid']), strtolower($deviceUuid))) {
+                    $pdo->rollBack();
+                    return self::failure('device_identity_mismatch', 'Use device replacement to change an active identity.');
+                }
                 if ($activation && !empty($activation['revoked_at'])) {
                     $pdo->rollBack();
                     return self::failure('device_revoked', 'This device has been permanently revoked.');
                 }
 
                 $excludeId = $activation ? (int) $activation['id'] : null;
-                if (!self::seatAvailable($license, $countsAsTerminal, $excludeId)) {
+                $sameSeat = $activation && (int) $activation['is_active'] === 1
+                    && strtolower((string) ($activation['device_uuid'] ?? '')) === strtolower($deviceUuid)
+                    && strtolower((string) ($activation['store_uuid'] ?? '')) === strtolower($storeUuid)
+                    && ($activation['device_role'] ?? '') === $role
+                    && (bool) $activation['counts_as_terminal'] === $countsAsTerminal;
+                if (!$sameSeat && !self::seatAvailable($license, $countsAsTerminal, $excludeId)) {
                     $pdo->rollBack();
                     return self::failure(
                         $countsAsTerminal ? 'terminal_limit' : 'management_device_limit',
@@ -225,10 +239,28 @@ final class EntitlementV2
         $deviceUuid = self::requiredUuid($request, 'device_uuid');
         $appVersion = self::optionalString($request, 'app_version', 50);
 
+        // Match seat mutations: license first, then the individual activation.
+        // Build the entitlement before releasing either row lock.
         $pdo = Database::pdo();
-        $licenseStmt = $pdo->prepare('SELECT * FROM licenses WHERE license_key = ? LIMIT 1');
-        $licenseStmt->execute([$licenseKey]);
-        $license = $licenseStmt->fetch();
+        $pdo->beginTransaction();
+        try {
+            $result = self::validateLocked($pdo, $licenseKey, $hwid, $storeUuid, $deviceUuid, $appVersion, $ip);
+            if ($result['ok'] ?? false) {
+                $pdo->commit();
+            } else {
+                $pdo->rollBack();
+            }
+            return $result;
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    private static function validateLocked(PDO $pdo, string $licenseKey, string $hwid, string $storeUuid,
+        string $deviceUuid, ?string $appVersion, ?string $ip): array
+    {
+        $license = self::findLicenseForUpdate($licenseKey);
         if (!$license) return self::failure('invalid', 'Invalid license key.');
         if (($license['status'] ?? '') !== 'active') return self::failure((string) $license['status'], 'This license is not active.');
         if (self::isExpired($license)) return self::failure('expired', 'This license has expired.');
@@ -236,19 +268,24 @@ final class EntitlementV2
             return self::failure('store_mismatch', 'Store identity does not match this license.');
         }
 
+        $lock = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' FOR UPDATE' : '';
         $stmt = $pdo->prepare(
-            'SELECT * FROM license_activations WHERE license_id = ? AND hwid = ? LIMIT 1'
+            'SELECT * FROM license_activations WHERE license_id = ? AND hwid = ? LIMIT 1' . $lock
         );
         $stmt->execute([(int) $license['id'], $hwid]);
         $activation = $stmt->fetch();
         if (!$activation || !(int) $activation['is_active']) return self::failure('device_inactive', 'This device is not active.');
+        if (!empty($activation['is_blocked'])) return self::failure('device_blocked', 'Device is blocked.');
         if (!empty($activation['revoked_at'])) return self::failure('device_revoked', 'This device has been permanently revoked.');
         if (!empty($activation['device_uuid']) && !hash_equals(strtolower((string) $activation['device_uuid']), strtolower($deviceUuid))) {
             return self::failure('device_identity_mismatch', 'Device identity does not match this activation.');
         }
 
+        if (!empty($activation['store_uuid']) && strtolower((string)$activation['store_uuid']) !== $storeUuid) {
+            return self::failure('store_mismatch', 'Activation belongs to another store.');
+        }
         // Upgrade an old v1 activation in place without consuming another seat.
-        if (empty($activation['device_uuid'])) {
+        if (empty($activation['device_uuid']) || empty($activation['store_uuid'])) {
             $collision = $pdo->prepare('SELECT id FROM license_activations WHERE device_uuid = ? AND id <> ? LIMIT 1');
             $collision->execute([$deviceUuid, (int) $activation['id']]);
             if ($collision->fetch()) return self::failure('device_identity_conflict', 'This device identity is already bound elsewhere.');
@@ -330,15 +367,19 @@ final class EntitlementV2
 
         return self::withSeatLock($licenseKey, function () use (
             $licenseKey, $requesterHwid, $oldDeviceUuid, $newHwid, $newDeviceUuid,
-            $role, $appVersion, $reason, $countsAsTerminal, $ip
+            $role, $appVersion, $reason, $countsAsTerminal, $ip, $request
         ): array {
             $pdo = Database::pdo();
             $pdo->beginTransaction();
             try {
                 $license = self::findLicenseForUpdate($licenseKey);
                 if (!$license) { $pdo->rollBack(); return self::failure('invalid', 'Invalid license key.'); }
+                if (($license['status'] ?? '') !== 'active' || self::isExpired($license) || empty($license['store_uuid'])) {
+                    $pdo->rollBack();
+                    return self::failure('license_inactive', 'An active store license is required.');
+                }
                 $requester = self::activeActivationByHwid((int) $license['id'], $requesterHwid);
-                if (!$requester || !self::canManageDevices($requester)) {
+                if (!$requester || !empty($requester['is_blocked']) || !self::canManageDevices($requester)) {
                     $pdo->rollBack();
                     return self::failure('permission_denied', 'Only an active manager device can replace another device.');
                 }
@@ -347,16 +388,49 @@ final class EntitlementV2
                 $old = $oldStmt->fetch();
                 if (!$old) { $pdo->rollBack(); return self::failure('device_not_found', 'Old device was not found.'); }
 
-                $collision = $pdo->prepare('SELECT * FROM license_activations WHERE device_uuid = ? OR (license_id = ? AND hwid = ?) LIMIT 1');
-                $collision->execute([$newDeviceUuid, (int) $license['id'], $newHwid]);
-                $existingNew = $collision->fetch();
-                if ($existingNew && (int) $existingNew['id'] !== (int) $old['id']) {
-                    if (!empty($existingNew['revoked_at'])) {
+                $store = strtolower((string) $license['store_uuid']);
+                if ((isset($request['expected_store_uuid']) && self::requiredUuid($request, 'expected_store_uuid') !== $store)
+                    || $oldDeviceUuid === $newDeviceUuid || !empty($old['is_blocked'])
+                    || strtolower((string) $old['store_uuid']) !== $store
+                    || $old['device_role'] !== $role) {
+                    $pdo->rollBack();
+                    return self::failure('replacement_identity_mismatch', 'Check original device, role and store.');
+                }
+                $receipt = hash('sha256', implode("\0", ['hercule-replace-v1', $store,
+                    $oldDeviceUuid, $newDeviceUuid, $newHwid, $role]));
+                $note = 'Replaced ' . $oldDeviceUuid . ' with ' . $newDeviceUuid;
+                $result = ['ok'=>true, 'new_device_uuid'=>$newDeviceUuid, 'device_role'=>$role,
+                    'counts_as_terminal'=>$countsAsTerminal, 'transition_id'=>$receipt];
+                if (!(int) $old['is_active'] || !empty($old['revoked_at'])) {
+                    // Only acknowledge the exact committed pair. Never consume a second seat.
+                    $check = $pdo->prepare("SELECT a.* FROM license_activations a
+                        WHERE a.license_id=? AND a.device_uuid=? AND a.hwid=? AND a.is_active=1
+                        AND a.revoked_at IS NULL AND EXISTS (SELECT 1 FROM subscription_events e
+                            WHERE e.license_id=a.license_id AND e.event_type='device_replaced_v2'
+                            AND e.created_by='api_v2' AND e.note=?) LIMIT 1");
+                    $check->execute([(int)$license['id'], $newDeviceUuid, $newHwid, $note]);
+                    $next = $check->fetch();
+                    if (!$next || empty($old['revoked_at']) || (int)$old['is_active'] || !empty($next['is_blocked'])
+                        || $next['device_role'] !== $role || !hash_equals((string)$next['hwid'], $newHwid)
+                        || strtolower((string)$next['store_uuid']) !== $store) {
                         $pdo->rollBack();
-                        return self::failure('replacement_device_revoked', 'Replacement device identity was previously revoked.');
+                        return self::failure('replacement_history_mismatch', 'No matching completed replacement.');
                     }
+                    $pdo->commit();
+                    return $result + ['duplicate'=>true, 'entitlement'=>self::entitlementByKey($licenseKey)];
+                }
+
+                $collision = $pdo->prepare('SELECT id FROM license_activations WHERE id<>? AND
+                    (device_uuid=? OR (license_id=? AND hwid=?)) LIMIT 1');
+                $collision->execute([(int)$old['id'], $newDeviceUuid, (int)$license['id'], $newHwid]);
+                if ($collision->fetch()) {
                     $pdo->rollBack();
                     return self::failure('replacement_identity_conflict', 'Replacement device is already registered.');
+                }
+                if (hash_equals((string)$old['hwid'], $newHwid)) {
+                    // Same hardware after reinstall. Keep the retired UUID and its revocation.
+                    $archive = 'retired-' . hash('sha256', $oldDeviceUuid . "\0" . $newHwid);
+                    $pdo->prepare('UPDATE license_activations SET hwid=? WHERE id=?')->execute([$archive, (int)$old['id']]);
                 }
 
                 $pdo->prepare(
@@ -379,13 +453,11 @@ final class EntitlementV2
                     $role, $countsAsTerminal ? 1 : 0, $appVersion, $ip,
                 ]);
                 self::bumpEntitlementVersion((int) $license['id'], $licenseKey);
-                self::logEvent((int) $license['id'], 'device_replaced_v2', 'Replaced ' . $oldDeviceUuid . ' with ' . $newDeviceUuid, 'api_v2');
+                // The retry proof is required. Failure to record it rolls back both seat changes.
+                $pdo->prepare('INSERT INTO subscription_events (license_id,event_type,note,created_by) VALUES (?,?,?,?)')
+                    ->execute([(int)$license['id'], 'device_replaced_v2', $note, 'api_v2']);
                 $pdo->commit();
-                return [
-                    'ok' => true,
-                    'new_device_uuid' => $newDeviceUuid,
-                    'entitlement' => self::entitlementByKey($licenseKey),
-                ];
+                return $result + ['duplicate'=>false, 'entitlement'=>self::entitlementByKey($licenseKey)];
             } catch (Throwable $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
                 throw $e;
@@ -438,7 +510,7 @@ final class EntitlementV2
         $stmt->execute($params);
         $active = (int) $stmt->fetchColumn();
         $limit = $countsAsTerminal
-            ? max(1, (int) $license['max_terminals'])
+            ? (empty($license['multi_cashier']) ? 1 : max(1, (int) $license['max_terminals']))
             : max(1, (int) $license['max_management_devices']);
         return $active < $limit;
     }
