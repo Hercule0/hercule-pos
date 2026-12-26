@@ -106,5 +106,30 @@ f495_check('full target seat rejects transition', ($blocked['ok'] ?? true) === f
 $source2Row=$pdo->query("SELECT is_active,device_uuid,store_uuid FROM license_activations WHERE license_id={$source2Id} AND hwid='FIX495-BLOCKED'")->fetch();
 f495_check('failed transition rolls source release back atomically', (int)$source2Row['is_active'] === 1 && strtolower((string)$source2Row['device_uuid']) === $blockedDevice && strtolower((string)$source2Row['store_uuid']) === $source2Store);
 
+// Server-02: replay, identity drift, capacity changes and blocked hardware.
+$pdo->exec('ALTER TABLE license_activations ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0');
+$extra = ['target_license_key'=>$targetKey,'hwid'=>'SEAT-02','store_uuid'=>$targetStore,
+    'device_uuid'=>f495_uuid('f'),'device_role'=>'cashier_terminal','seat_receipt_version'=>1];
+$first = DeviceLicenseTransition::transition($extra);
+f495_check('fresh seat yields a signed receipt field', ($first['seat_created'] ?? null) === true);
+$version = $first['entitlement']['entitlement_version'] ?? 0;
+$again = DeviceLicenseTransition::transition($extra);
+f495_check('replay never creates a second seat', ($again['duplicate'] ?? false) && ($again['seat_created'] ?? null) === false
+    && $version > 0 && $again['entitlement']['entitlement_version'] === $version);
+$drift = array_replace($extra,['device_uuid'=>f495_uuid('d')]);
+$drift['license_key']=$targetKey;
+f495_check('transition preserves active identity', (DeviceLicenseTransition::transition($drift)['status'] ?? '')==='device_identity_mismatch');
+f495_check('activation preserves active identity', (EntitlementV2::activate($drift)['status'] ?? '')==='device_identity_mismatch');
+$pdo->exec("UPDATE licenses SET max_terminals=1 WHERE id={$targetId}");
+$extra['license_key']=$targetKey;
+f495_check('reduced quota retains exact activation', (EntitlementV2::activate($extra)['ok'] ?? false)===true);
+$more = array_replace($extra,['hwid'=>'SEAT-03','device_uuid'=>f495_uuid('e')]);
+f495_check('reduced quota blocks new seats', (DeviceLicenseTransition::transition($more)['status'] ?? '')==='terminal_limit');
+$pdo->exec("UPDATE licenses SET max_terminals=3 WHERE id={$targetId}");
+f495_check('upgraded quota admits one extra terminal', (DeviceLicenseTransition::transition($more)['seat_created'] ?? false)===true);
+$pdo->exec("UPDATE license_activations SET is_blocked=1 WHERE hwid='SEAT-02'");
+f495_check('blocked device cannot retry a transition', (DeviceLicenseTransition::transition($extra)['status'] ?? '')==='device_blocked');
+f495_check('blocked device cannot validate', (EntitlementV2::validate($extra)['status'] ?? '')==='device_blocked');
+
 if ($failures) { fwrite(STDERR, 'Fix495 failures: '.implode(', ', $failures)."\n"); exit(1); }
 echo "PASS Fix495 device license transition — atomic move, idempotent retry, rollback-on-seat-limit=true\n";
