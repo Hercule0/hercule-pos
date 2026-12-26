@@ -103,6 +103,15 @@ try {
                 ai_quota_singleflight('other', static fn() => ['ok'])];
     });
     if ($nested !== [null, ['ok']]) $fail('flight isolation');
+    $receipt = ai_quota_reserve_request('test','understand','fast','key','a');
+    if (!$receipt['ok']) $fail('initial receipt');
+    $repeat = ai_quota_reserve_request('test','understand','fast','key','a');
+    if ($repeat['code'] !== 'AI_REQUEST_ALREADY_RESERVED') $fail('pending replay');
+    ai_quota_release_request($receipt,true);
+    if (!ai_quota_reserve_request('test','understand','fast','key','a',true)['ok']) $fail('cached replay');
+    if (ai_quota_reserve_request('test','understand','fast','key','b',true)['code'] !== 'AI_REQUEST_ID_CONFLICT') $fail('changed prompt');
+    if (ai_quota_reserve_request('test','understand','fast','key','a')['code'] !== 'AI_REQUEST_ALREADY_RESERVED') $fail('evicted replay');
+    if (ai_quota_state_snapshot()['global']['requests'] !== 2) $fail('replay charged twice');
     $path = ai_quota_state_file();
     file_put_contents($path, '{');
     try {
