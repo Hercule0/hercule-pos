@@ -35,7 +35,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
-    if ($action === 'update_device') {
+    if ($action === 'recover_manager_auth') {
+        // Keep the existing activation and all seats intact. Only the owner
+        // may authorize a new verifier read directly from the Manager PC.
+        try {
+            if (Auth::currentRole() !== 'owner') throw new RuntimeException('Owner required');
+            $raw = (string) ($_POST['manager_request'] ?? '');
+            if (strlen($raw) > 1024) throw new InvalidArgumentException();
+            $proof = json_decode($raw, true, 4, JSON_THROW_ON_ERROR);
+            $fp = $proof['fingerprint'] ?? null;
+            $issued = $proof['issued'] ?? null;
+            if (($proof['version'] ?? null) !== 1 || !is_string($fp) || !preg_match('/^[0-9a-f]{64}$/D', $fp)
+                || !is_int($issued) || $issued > time()+60 || $issued < time()-900
+                || !hash_equals(substr($fp, -8), trim((string) ($_POST['manager_confirm'] ?? '')))) {
+                throw new InvalidArgumentException();
+            }
+            $pdo->beginTransaction();
+            $stmt = $pdo->prepare("SELECT a.*, l.license_uuid AS bound_license
+                FROM license_activations a JOIN licenses l ON l.id=a.license_id
+                WHERE a.id=? AND a.is_active=1 AND a.revoked_at IS NULL AND a.is_blocked=0
+                  AND a.device_role IN ('manager_server','manager_terminal')
+                  AND a.store_uuid=l.store_uuid AND l.status='active' AND l.multi_cashier=1
+                  AND (l.expires_at IS NULL OR l.expires_at>CURRENT_TIMESTAMP) FOR UPDATE");
+            $stmt->execute([$activationId]);
+            $row = $stmt->fetch();
+            if (!$row || empty($row['device_uuid']) || empty($row['store_uuid']) || empty($row['bound_license'])
+                || strtolower($row['device_uuid']) !== ($proof['device'] ?? null)
+                || strtolower($row['store_uuid']) !== ($proof['store'] ?? null)
+                || strtolower($row['bound_license']) !== ($proof['license'] ?? null)
+                || hash('sha256', $row['hwid']) !== ($proof['hardware'] ?? null)) throw new RuntimeException();
+            $note = 'Manager credential rotation #' . $activationId . ' ' . hash('sha256', $fp);
+            $seen = $pdo->prepare('SELECT 1 FROM subscription_events WHERE license_id=? AND note=? LIMIT 1');
+            $seen->execute([$row['license_id'], $note]);
+            if ($seen->fetchColumn()) throw new RuntimeException();
+            $change = $pdo->prepare('UPDATE license_activations SET certificate_fingerprint=? WHERE id=?');
+            $change->execute([$fp,$activationId]);
+            if ($change->rowCount() !== 1) throw new RuntimeException();
+            $audit = $pdo->prepare('INSERT INTO subscription_events (license_id,event_type,note,created_by) VALUES (?,?,?,?)');
+            $audit->execute([$row['license_id'],'device_updated',$note,$admin]);
+            $pdo->commit();
+            flash_set('Manager credential updated. Retry the pending operation on the Manager PC.');
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            flash_set('Approval failed. Check owner access, active Manager, identity and a fresh unused request.', 'error');
+        }
+    } elseif ($action === 'update_device') {
         $deviceName = mb_substr(trim($_POST['device_name'] ?? ''), 0, 100);
         $adminNote = mb_substr(trim($_POST['admin_note'] ?? ''), 0, 255);
 
@@ -132,7 +176,12 @@ $offset = ($currentPage - 1) * $perPage;
 $selectDeviceFields = $deviceSchemaReady
     ? 'a.device_name, a.app_version, a.admin_note, a.is_blocked, a.blocked_at, a.blocked_by,'
     : 'NULL AS device_name, NULL AS app_version, NULL AS admin_note, 0 AS is_blocked, NULL AS blocked_at, NULL AS blocked_by,';
-$sql = "SELECT a.id, a.license_id, a.hwid, {$selectDeviceFields}
+$managerField = 'NULL AS recovery_role';
+if ($deviceSchemaReady && Auth::currentRole() === 'owner' && Auth::can('licenses.manage')) {
+    require_once __DIR__ . '/../../includes/EntitlementV2.php';
+    if (EntitlementV2::schemaReady()) $managerField = 'a.device_role AS recovery_role';
+}
+$sql = "SELECT {$managerField}, a.id, a.license_id, a.hwid, {$selectDeviceFields}
                a.is_active, a.activated_at, a.last_seen_at, a.ip_address,
                l.license_key, l.status AS license_status, l.plan,
                c.name AS customer_name
@@ -254,6 +303,19 @@ flash_render();
                         <p class="device-note" dir="auto"><?= htmlspecialchars($d['admin_note']) ?></p>
                     <?php endif; ?>
 
+                    <?php if (in_array($d['recovery_role'], ['manager_server','manager_terminal'], true) && $d['is_active'] && !$isBlocked): ?>
+                    <details>
+                        <summary>Recover manager authentication</summary>
+                        <form method="post" data-confirm="Replace this manager credential? The previous credential will stop working.">
+                            <?= Csrf::field() ?>
+                            <input type="hidden" name="activation_id" value="<?= (int)$d['id'] ?>">
+                            <p>Only use the request read directly on the trusted Manager PC. Never accept a request from a message or support ticket.</p>
+                            <label>Manager request (15 minutes)<textarea name="manager_request" required maxlength="1024"></textarea></label>
+                            <label>Last 8 fingerprint characters shown on the Manager PC<input name="manager_confirm" required pattern="[a-f0-9]{8}" maxlength="8"></label>
+                            <button type="submit" name="action" value="recover_manager_auth">Approve manager recovery</button>
+                        </form>
+                    </details>
+                    <?php endif; ?>
                     <footer>
                         <button type="button" class="table-btn" data-open-device-dialog="device-dialog-<?= (int)$d['id'] ?>" <?= !$deviceSchemaReady ? 'disabled' : '' ?>>Edit</button>
 
