@@ -131,5 +131,26 @@ $pdo->exec("UPDATE license_activations SET is_blocked=1 WHERE hwid='SEAT-02'");
 f495_check('blocked device cannot retry a transition', (DeviceLicenseTransition::transition($extra)['status'] ?? '')==='device_blocked');
 f495_check('blocked device cannot validate', (EntitlementV2::validate($extra)['status'] ?? '')==='device_blocked');
 
+// Server-03: same-hardware reinstall, lost reply, collision and stale replay.
+$swap = ['license_key'=>$targetKey,'requester_hwid'=>'FIX495-MANAGER','expected_store_uuid'=>$targetStore,
+    'old_device_uuid'=>$more['device_uuid'],'new_device_uuid'=>f495_uuid('d'),
+    'new_hwid'=>'SEAT-03','device_role'=>'cashier_terminal'];
+$wrongStore=EntitlementV2::replaceDevice(array_replace($swap,['expected_store_uuid'=>$sourceStore]));
+f495_check('wrong store cannot retire cashier', ($wrongStore['status'] ?? '')==='replacement_identity_mismatch');
+$used=EntitlementV2::replaceDevice(array_replace($swap,['new_hwid'=>'FIX495-HWID']));
+f495_check('busy hardware does not retire old device', ($used['status'] ?? '')==='replacement_identity_conflict');
+$done=EntitlementV2::replaceDevice($swap);
+f495_check('same hardware uses new UUID without another seat', ($done['ok'] ?? false) && $done['device_role']==='cashier_terminal' && !$done['duplicate']);
+$again=EntitlementV2::replaceDevice($swap);
+f495_check('lost response retry binds both devices', ($again['duplicate'] ?? false)
+    && $again['transition_id']===$done['transition_id']
+    && $again['entitlement']['entitlement_version']===$done['entitlement']['entitlement_version']);
+$stale=EntitlementV2::replaceDevice(array_replace($swap,['new_device_uuid'=>f495_uuid('1'),'new_hwid'=>'OTHER']));
+f495_check('retired device cannot mint a second successor', ($stale['status'] ?? '')==='replacement_history_mismatch');
+$oldCheck=EntitlementV2::validate($more);
+f495_check('old identity fails validation', ($oldCheck['ok'] ?? true)===false);
+$nextCheck=EntitlementV2::validate(array_replace($more,['device_uuid'=>$swap['new_device_uuid']]));
+f495_check('only the successor validates', ($nextCheck['ok'] ?? false)===true);
+
 if ($failures) { fwrite(STDERR, 'Fix495 failures: '.implode(', ', $failures)."\n"); exit(1); }
 echo "PASS Fix495 device license transition — atomic move, idempotent retry, rollback-on-seat-limit=true\n";
