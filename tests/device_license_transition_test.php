@@ -152,5 +152,32 @@ f495_check('old identity fails validation', ($oldCheck['ok'] ?? true)===false);
 $nextCheck=EntitlementV2::validate(array_replace($more,['device_uuid'=>$swap['new_device_uuid']]));
 f495_check('only the successor validates', ($nextCheck['ok'] ?? false)===true);
 
+// Server-05: crash between legacy binding and last-seen update.
+$legacy = ['license_key'=>$targetKey,'hwid'=>'OLD-V1','store_uuid'=>$targetStore,'device_uuid'=>f495_uuid('0')];
+$pdo->prepare('INSERT INTO license_activations (license_id,hwid) VALUES (?,?)')->execute([$targetId,'OLD-V1']);
+$pdo->exec("CREATE TRIGGER fail_seen BEFORE UPDATE OF last_seen_at ON license_activations
+    WHEN OLD.hwid='OLD-V1' BEGIN SELECT RAISE(ABORT,'forced_seen_failure'); END");
+$aborted = false;
+try {
+    EntitlementV2::validate($legacy);
+} catch (PDOException $error) {
+    $aborted = str_contains($error->getMessage(), 'forced_seen_failure');
+}
+$readLegacy = static function() use ($pdo) {
+    return $pdo->query("SELECT * FROM license_activations WHERE hwid='OLD-V1'")->fetch();
+};
+$after = $readLegacy();
+f495_check('failed validation rolls back entire binding', $aborted && !$pdo->inTransaction()
+    && $after['device_uuid']===null && $after['store_uuid']===null && $after['paired_at']===null);
+$pdo->exec('DROP TRIGGER fail_seen');
+f495_check('retry binds the original row', (EntitlementV2::validate($legacy)['ok'] ?? false)
+    && $readLegacy()['id']===$after['id']);
+$other = array_replace($legacy,['device_uuid'=>f495_uuid('9')]);
+f495_check('second UUID cannot take over binding', (EntitlementV2::validate($other)['status'] ?? '')==='device_identity_mismatch'
+    && !$pdo->inTransaction() && $readLegacy()['device_uuid']===$legacy['device_uuid']);
+$pdo->prepare("UPDATE license_activations SET store_uuid=? WHERE hwid='OLD-V1'")->execute([$sourceStore]);
+f495_check('mismatched activation store fails closed', (EntitlementV2::validate($legacy)['status'] ?? '')==='store_mismatch'
+    && !$pdo->inTransaction() && $readLegacy()['store_uuid']===$sourceStore);
+
 if ($failures) { fwrite(STDERR, 'Fix495 failures: '.implode(', ', $failures)."\n"); exit(1); }
 echo "PASS Fix495 device license transition — atomic move, idempotent retry, rollback-on-seat-limit=true\n";
