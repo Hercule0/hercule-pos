@@ -78,7 +78,7 @@ function ai_quota_transaction(callable $callback) {
             $data = json_decode((string)@file_get_contents($path), true);
             if (($data['day'] ?? null) !== $state['day'] || ($data['version'] ?? null) !== 1
                 || !is_int($data['global']['used_units'] ?? null) || !is_int($data['global']['requests'] ?? null)
-                || !is_array($data['licenses'] ?? null) || !is_array($data['providers'] ?? null)) {
+                || !is_array($data['receipts'] ?? []) || !is_array($data['licenses'] ?? null) || !is_array($data['providers'] ?? null)) {
                 throw new AiQuotaStorageError();
             }
             $state = $data;
@@ -147,8 +147,27 @@ function ai_quota_effective_tier_for_usage(string $requestedTier, float $license
     if ($tier === 'strongest' && $heavyMax >= 0 && $heavyUsed >= $heavyMax) return 'standard';
     return $tier;
 }
-function ai_quota_reserve_request(string $licenseHash, string $mode, string $requestedTier): array {
-    return ai_quota_transaction(function (&$state) use ($licenseHash, $mode, $requestedTier) {
+function ai_quota_reserve_request(string $licenseHash, string $mode, string $requestedTier, string $key = '', string $fingerprint = '', bool $cached = false): array {
+    return ai_quota_transaction(function (&$state) use ($licenseHash, $mode, $requestedTier, $key, $fingerprint, $cached) {
+        if ($key !== '') {
+            // Check yesterday under the same ledger lock so midnight cannot split a retry.
+            $entry = $state['receipts'][$key] ?? null;
+            if ($entry === null) {
+                $prev = gmdate('Y-m-d', strtotime($state['day'].' 00:00:00 UTC') - 86400);
+                $path = ai_quota_state_dir().'/quota-'.str_replace('-', '', $prev).'.json';
+                clearstatcache(true, $path);
+                if (file_exists($path)) {
+                    $old = json_decode((string)@file_get_contents($path), true);
+                    if (($old['day'] ?? null) !== $prev || !is_array($old['receipts'] ?? [])) throw new AiQuotaStorageError();
+                    $entry = $old['receipts'][$key] ?? null;
+                }
+            }
+            if ($entry !== null) {
+                if ($entry !== $fingerprint) return ['ok'=>false,'code'=>'AI_REQUEST_ID_CONFLICT'];
+                if (!$cached) return ['ok'=>false,'code'=>'AI_REQUEST_ALREADY_RESERVED'];
+            }
+        }
+        if ($cached) return ['ok'=>true,'cache_hit'=>true];
         $license = is_array($state['licenses'][$licenseHash] ?? null) ? $state['licenses'][$licenseHash] : [
             'used_units'=>0,'requests'=>0,'heavy_requests'=>0,'estimated_tokens'=>0,'last_seen'=>0,'inflight'=>[]
         ];
@@ -176,6 +195,7 @@ function ai_quota_reserve_request(string $licenseHash, string $mode, string $req
         }
         $id = bin2hex(random_bytes(8));
         $expiry = time() + ai_quota_env_int('HERCULE_AI_INFLIGHT_TTL_SEC', 75, 20, 300);
+        if ($key !== '') $state['receipts'][$key] = $fingerprint;
         $license['inflight'][$id] = $expiry;
         $license['used_units'] = (int)$license['used_units'] + $units;
         $license['requests'] = (int)$license['requests'] + 1;
@@ -185,7 +205,7 @@ function ai_quota_reserve_request(string $licenseHash, string $mode, string $req
         $state['global']['used_units'] = $globalUsed + $units;
         $state['global']['requests'] = (int)($state['global']['requests'] ?? 0) + 1;
         return [
-            'ok'=>true,'id'=>$id,'license_hash'=>$licenseHash,'mode'=>ai_quota_usage_mode(max($licenseRatio,$globalRatio)),
+            'ok'=>true,'id'=>$id,'receipt'=>$key,'license_hash'=>$licenseHash,'mode'=>ai_quota_usage_mode(max($licenseRatio,$globalRatio)),
             'requested_tier'=>$requestedTier,'effective_tier'=>$effectiveTier,'request_mode'=>$mode,'units'=>$units,
             'license_budget'=>$licenseBudget,'global_budget'=>$usableGlobal,
         ];
@@ -199,6 +219,7 @@ function ai_quota_release_request(array $reservation, bool $success, int $estima
         if (!$license || !isset($license['inflight'][(string)$reservation['id']])) return null;
         unset($license['inflight'][(string)$reservation['id']]);
         if (!$success) {
+            if (!empty($reservation['receipt'])) unset($state['receipts'][$reservation['receipt']]);
             $units = max(0, (int)($reservation['units'] ?? 0));
             $license['used_units'] = max(0, (int)$license['used_units'] - $units);
             $license['requests'] = max(0, (int)$license['requests'] - 1);
