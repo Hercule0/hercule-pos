@@ -149,13 +149,27 @@ final class EntitlementV2
                 );
                 $existingStmt->execute([(int) $license['id'], $hwid]);
                 $activation = $existingStmt->fetch();
+                if (!empty($activation['is_blocked'])) {
+                    $pdo->rollBack();
+                    return self::failure('device_blocked', 'Device is blocked.');
+                }
+                if ($activation && (int) $activation['is_active'] === 1 && !empty($activation['device_uuid'])
+                    && !hash_equals(strtolower((string) $activation['device_uuid']), strtolower($deviceUuid))) {
+                    $pdo->rollBack();
+                    return self::failure('device_identity_mismatch', 'Use device replacement to change an active identity.');
+                }
                 if ($activation && !empty($activation['revoked_at'])) {
                     $pdo->rollBack();
                     return self::failure('device_revoked', 'This device has been permanently revoked.');
                 }
 
                 $excludeId = $activation ? (int) $activation['id'] : null;
-                if (!self::seatAvailable($license, $countsAsTerminal, $excludeId)) {
+                $sameSeat = $activation && (int) $activation['is_active'] === 1
+                    && strtolower((string) ($activation['device_uuid'] ?? '')) === strtolower($deviceUuid)
+                    && strtolower((string) ($activation['store_uuid'] ?? '')) === strtolower($storeUuid)
+                    && ($activation['device_role'] ?? '') === $role
+                    && (bool) $activation['counts_as_terminal'] === $countsAsTerminal;
+                if (!$sameSeat && !self::seatAvailable($license, $countsAsTerminal, $excludeId)) {
                     $pdo->rollBack();
                     return self::failure(
                         $countsAsTerminal ? 'terminal_limit' : 'management_device_limit',
@@ -242,6 +256,7 @@ final class EntitlementV2
         $stmt->execute([(int) $license['id'], $hwid]);
         $activation = $stmt->fetch();
         if (!$activation || !(int) $activation['is_active']) return self::failure('device_inactive', 'This device is not active.');
+        if (!empty($activation['is_blocked'])) return self::failure('device_blocked', 'Device is blocked.');
         if (!empty($activation['revoked_at'])) return self::failure('device_revoked', 'This device has been permanently revoked.');
         if (!empty($activation['device_uuid']) && !hash_equals(strtolower((string) $activation['device_uuid']), strtolower($deviceUuid))) {
             return self::failure('device_identity_mismatch', 'Device identity does not match this activation.');
@@ -438,7 +453,7 @@ final class EntitlementV2
         $stmt->execute($params);
         $active = (int) $stmt->fetchColumn();
         $limit = $countsAsTerminal
-            ? max(1, (int) $license['max_terminals'])
+            ? (empty($license['multi_cashier']) ? 1 : max(1, (int) $license['max_terminals']))
             : max(1, (int) $license['max_management_devices']);
         return $active < $limit;
     }
