@@ -70,3 +70,9 @@ Successful routing response:
 ```
 
 The endpoint is a routing service, not a database execution service. The desktop application remains responsible for executing the approved local report handler and enforcing its own user permissions.
+
+## Server-07 quota deployment
+
+Drain old workers before replacing the gateway and quota manager together. Use one persistent private HERCULE_AI_QUOTA_DIR outside the web root on a filesystem supporting flock and atomic rename. Independent replicas with separate volumes do not share limits. Preserve existing daily JSON files. On AI_QUOTA_STORAGE_UNAVAILABLE (503), inspect storage permissions, disk space and the ledger, then restore a verified copy if damaged. Do not delete the ledger to clear the error.
+
+Concurrent identical license/mode/prompt requests receive 429 AI_REQUEST_IN_PROGRESS. Retry after the indicated delay. Completed responses are reused only while cached. Cache eviction, disabled caching, process death before cache publication and retries after expiry can incur a new charge. This is not durable request-ID deduplication. Test with php tests/ai_gateway_security_test.php before rollout.
