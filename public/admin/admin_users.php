@@ -5,7 +5,8 @@ Auth::requirePermission('admins.manage');
 
 $pdo = Database::pdo();
 $error = null;
-$roles = ['owner', 'support', 'read_only'];
+$isOwner = Auth::currentRole() === 'owner';
+$roles = $isOwner ? ['read_only', 'support', 'owner'] : ['read_only', 'support'];
 $currentAdminId = (int) $_SESSION['admin_id'];
 
 function admin_audit(PDO $pdo, int $actorId, ?int $targetId, string $action, ?string $details = null): void
@@ -31,6 +32,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } else {
         try {
             $pdo->beginTransaction();
+            $targetId = $action === 'create' ? 0 : (int) ($_POST['admin_id'] ?? 0);
+            $target = Auth::lockAdminChange($pdo, $currentAdminId, $targetId);
 
             if ($action === 'create') {
                 $username = trim($_POST['username'] ?? '');
@@ -53,15 +56,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $stmt->execute([$username, password_hash($temporaryPassword, PASSWORD_DEFAULT), $role]);
                 $targetId = (int) $pdo->lastInsertId();
                 admin_audit($pdo, $currentAdminId, $targetId, 'admin_created', 'role=' . $role);
-                flash_set("Administrator {$username} created. They must change the temporary password.", 'success');
+                $success = "Administrator {$username} created. They must change the temporary password.";
             } else {
-                $targetId = (int) ($_POST['admin_id'] ?? 0);
-                $lock = $pdo->prepare('SELECT id, username, role, is_active FROM admin_users WHERE id = ? FOR UPDATE');
-                if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
-                    $lock = $pdo->prepare('SELECT id, username, role, is_active FROM admin_users WHERE id = ?');
-                }
-                $lock->execute([$targetId]);
-                $target = $lock->fetch();
                 if (!$target) {
                     throw new RuntimeException('Administrator not found.');
                 }
@@ -79,10 +75,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                     $pdo->prepare('UPDATE admin_users SET role = ? WHERE id = ?')->execute([$newRole, $targetId]);
                     admin_audit($pdo, $currentAdminId, $targetId, 'role_changed', $target['role'] . ' -> ' . $newRole);
-                    flash_set('Administrator role updated.', 'success');
+                    $success = 'Administrator role updated.';
                 } elseif ($action === 'toggle_active') {
                     if ($targetId === $currentAdminId) {
                         throw new RuntimeException('You cannot disable your own account.');
+                    }
+                    $expected = $_POST['expected_active'] ?? null;
+                    if (!in_array($expected, ['0', '1'], true) || (int) $expected !== (int) $target['is_active']) {
+                        throw new RuntimeException('Account status changed. Refresh and try again.');
                     }
                     $next = (int) $target['is_active'] === 1 ? 0 : 1;
                     if ($next === 0 && $target['role'] === 'owner' && active_owner_count($pdo) <= 1) {
@@ -93,7 +93,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $pdo->prepare('DELETE FROM user_sessions WHERE admin_id = ?')->execute([$targetId]);
                     }
                     admin_audit($pdo, $currentAdminId, $targetId, $next ? 'admin_enabled' : 'admin_disabled');
-                    flash_set($next ? 'Administrator enabled.' : 'Administrator disabled; future sign-ins and remembered sessions are revoked.', 'success');
+                    $success = $next ? 'Administrator enabled.' : 'Administrator disabled; future sign-ins and remembered sessions are revoked.';
                 } elseif ($action === 'reset_mfa') {
                     if (empty($_POST['confirm_reset_mfa'])) {
                         throw new RuntimeException('Confirm the MFA reset first.');
@@ -102,7 +102,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'UPDATE admin_users SET totp_enabled = 0, totp_secret = NULL, recovery_codes = NULL WHERE id = ?'
                     )->execute([$targetId]);
                     admin_audit($pdo, $currentAdminId, $targetId, 'mfa_reset');
-                    flash_set('MFA reset. The administrator can configure it again after signing in.', 'success');
+                    $success = 'MFA reset. The administrator can configure it again after signing in.';
                 } elseif ($action === 'delete') {
                     if ($targetId === $currentAdminId) {
                         throw new RuntimeException('You cannot delete your own account.');
@@ -112,13 +112,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                     admin_audit($pdo, $currentAdminId, $targetId, 'admin_deleted', 'username=' . $target['username']);
                     $pdo->prepare('DELETE FROM admin_users WHERE id = ?')->execute([$targetId]);
-                    flash_set('Administrator permanently deleted.', 'success');
+                    $success = 'Administrator permanently deleted.';
                 } else {
                     throw new RuntimeException('Unknown administrator action.');
                 }
             }
 
             $pdo->commit();
+            flash_set($success, 'success');
             header('Location: /public/admin/admin_users.php');
             exit;
         } catch (PDOException $e) {
@@ -171,7 +172,7 @@ render_header('Administrators');
                             <?php if (!$admin['is_active']): ?><span class="badge badge-revoked">DISABLED</span><?php endif; ?>
                         </div>
                     </div>
-                    <?php if ((int) $admin['id'] !== $currentAdminId): ?>
+                    <?php if ((int) $admin['id'] !== $currentAdminId && ($isOwner || $admin['role'] !== 'owner')): ?>
                     <div class="grid-card-actions">
                         <form method="post" class="admin-delete-form" data-confirm="Permanently delete this administrator?" data-password-prompt="Enter your password to delete this administrator:">
                             <?= Csrf::field() ?><input type="hidden" name="action" value="delete"><input type="hidden" name="admin_id" value="<?= (int) $admin['id'] ?>">
@@ -197,7 +198,7 @@ render_header('Administrators');
                     <?php endif; ?>
                 </div>
 
-                <?php if ((int) $admin['id'] !== $currentAdminId): ?>
+                <?php if ((int) $admin['id'] !== $currentAdminId && ($isOwner || $admin['role'] !== 'owner')): ?>
                 <div class="grid-card-footer admin-card-footer">
                     <form method="post" class="admin-role-form" data-password-prompt="Enter your password to update this administrator role:">
                         <?= Csrf::field() ?><input type="hidden" name="action" value="change_role"><input type="hidden" name="admin_id" value="<?= (int) $admin['id'] ?>">
@@ -206,7 +207,7 @@ render_header('Administrators');
                     </form>
                     <div class="admin-toggle-row">
                         <form method="post" class="admin-toggle-form" data-password-prompt="Enter your password to change this administrator access:">
-                            <?= Csrf::field() ?><input type="hidden" name="action" value="toggle_active"><input type="hidden" name="admin_id" value="<?= (int) $admin['id'] ?>">
+                            <?= Csrf::field() ?><input type="hidden" name="action" value="toggle_active"><input type="hidden" name="expected_active" value="<?= (int) $admin['is_active'] ?>"><input type="hidden" name="admin_id" value="<?= (int) $admin['id'] ?>">
                             <button type="submit" class="grid-card-btn admin-toggle-btn <?= $admin['is_active'] ? 'is-disable' : 'is-enable' ?>"><?= $admin['is_active'] ? 'Disable Access' : 'Enable Access' ?></button>
                         </form>
                     </div>
