@@ -33,7 +33,7 @@ $end = $size - 1;
 $status = 200;
 $range = trim((string)($_SERVER['HTTP_RANGE'] ?? ''));
 if ($range !== '') {
-    if (!preg_match('/^bytes=(\d*)-(\d*)$/', $range, $m)) {
+    if ($range === 'bytes=-' || !preg_match('/^bytes=(\d*)-(\d*)$/', $range, $m)) {
         header('Content-Range: bytes */' . $size);
         http_response_code(416);
         exit;
@@ -54,6 +54,27 @@ if ($range !== '') {
     $status = 206;
 }
 
+// Validate the actual open handle before committing success headers.
+$fh = @fopen($path, 'rb');
+$stat = is_resource($fh) ? fstat($fh) : false;
+if (!$stat || (int)$stat['size'] !== $size || fseek($fh, $start) !== 0) {
+    if (is_resource($fh)) fclose($fh);
+    json_response(['ok'=>false,'code'=>'ARTIFACT_UNAVAILABLE','error'=>'Artifact unreadable'], 503);
+}
+if ($artifact === 'installer') {
+    $digest = strtolower((string)($grant['installer_sha256'] ?? ''));
+    if (!preg_match('/^[a-f0-9]{64}$/D', $digest) || (int)($grant['installer_size'] ?? 0) !== $size) {
+        fclose($fh);
+        json_response(['ok'=>false,'code'=>'ARTIFACT_MISMATCH','error'=>'Check release metadata'], 503);
+    }
+    $tag = '"' . $digest . '"';
+    $match = trim((string)($_SERVER['HTTP_IF_MATCH'] ?? ''));
+    if ($match !== '' && $match !== '*' && !in_array($tag, array_map('trim', explode(',', $match)), true)) {
+        fclose($fh);
+        json_response(['ok'=>false,'code'=>'RELEASE_CHANGED','error'=>'Refresh release'], 412);
+    }
+    header('ETag: ' . $tag);
+}
 $length = $end - $start + 1;
 while (ob_get_level() > 0) @ob_end_clean();
 @set_time_limit(0);
@@ -63,7 +84,7 @@ header('Content-Type: ' . $file['mime']);
 header('Content-Disposition: attachment; filename="' . addcslashes($file['filename'], '"\\') . '"');
 header('Accept-Ranges: bytes');
 header('Content-Length: ' . $length);
-header('Cache-Control: private, no-store, max-age=0');
+header('Cache-Control: private, no-store, no-transform, max-age=0');
 header('X-Content-Type-Options: nosniff');
 if ($status === 206) {
     http_response_code(206);
@@ -77,9 +98,6 @@ if ($artifact === 'installer') {
     try { ReleaseManager::recordEvent((int)$grant['release_id'], (int)$grant['license_id'], (int)$grant['activation_id'], 'download_started', null); } catch (Throwable $e) {}
 }
 
-$fh = fopen($path, 'rb');
-if (!is_resource($fh)) exit;
-fseek($fh, $start);
 $remaining = $length;
 $chunkSize = 1024 * 1024;
 while ($remaining > 0 && !feof($fh)) {
