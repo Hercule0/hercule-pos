@@ -108,6 +108,22 @@ function ai_call_provider(string $provider, string $prompt, int $maxTokens, stri
     return ['skip'=>true];
 }
 function ai_providers(string $prompt, int $maxTokens, array $route = []): array {
+    $license = trim((string)($route['license_hash'] ?? ''));
+    $mode = strtolower(trim((string)($route['mode'] ?? 'synthesize')));
+    try {
+        $result = ai_quota_singleflight(ai_quota_cache_path($license, $mode, $prompt),
+            static fn() => ai_providers_locked($prompt, $maxTokens, $route));
+    } catch (AiQuotaStorageError $e) {
+        ai_json(['ok'=>false,'code'=>'AI_QUOTA_STORAGE_UNAVAILABLE','error'=>'خدمة الذكاء السحابي غير متاحة مؤقتاً.'], 503);
+    }
+    if ($result === null) {
+        header('Retry-After: 3');
+        ai_json(['ok'=>false,'code'=>'AI_REQUEST_IN_PROGRESS','error'=>'الطلب قيد المعالجة حالياً.'], 429);
+    }
+    return $result;
+}
+
+function ai_providers_locked(string $prompt, int $maxTokens, array $route = []): array {
     $errors = [];
     $requestedTier = ai_model_router_tier((string)($route['tier'] ?? 'standard'));
     $mode = strtolower(trim((string)($route['mode'] ?? 'synthesize')));
