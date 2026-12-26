@@ -50,6 +50,7 @@ function v2_signed_response(array $result, int $failureCode = 200): void
             'source_released' => array_key_exists('source_released', $result) ? (bool) $result['source_released'] : null,
             'duplicate' => array_key_exists('duplicate', $result) ? (bool) $result['duplicate'] : null,
             'transition_id' => $result['transition_id'] ?? null,
+            'seat_created' => $result['seat_created'] ?? null,
             'manager_auth_required' => array_key_exists('manager_auth_required', $result) ? (bool) $result['manager_auth_required'] : null,
             'manager_auth_token_issued' => array_key_exists('manager_auth_token_issued', $result) ? (bool) $result['manager_auth_token_issued'] : null,
             'manager_auth_token' => $result['manager_auth_token'] ?? null,
