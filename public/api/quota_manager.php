@@ -44,25 +44,76 @@ function ai_quota_default_state(): array {
         'providers'=>[],
     ];
 }
-function ai_quota_transaction(callable $callback) {
-    $path = ai_quota_state_file();
-    $fh = @fopen($path, 'c+');
-    if (!$fh) { $fallback = ai_quota_default_state(); return $callback($fallback); }
+final class AiQuotaStorageError extends RuntimeException {}
+
+function ai_quota_write(string $path, array $state): void {
+    $json = json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $tmp = $path.'.'.bin2hex(random_bytes(12)).'.tmp';
+    $fh = @fopen($tmp, 'xb');
+    if (!$fh) throw new AiQuotaStorageError();
     try {
-        if (!flock($fh, LOCK_EX)) { $fallback = ai_quota_default_state(); return $callback($fallback); }
-        rewind($fh);
-        $raw = stream_get_contents($fh);
-        $state = is_string($raw) && trim($raw) !== '' ? json_decode($raw, true) : null;
-        if (!is_array($state) || ($state['day'] ?? '') !== ai_quota_day()) $state = ai_quota_default_state();
+        if (!@chmod($tmp, 0600) || $json === false || @fwrite($fh, $json) !== strlen($json)
+            || !@fflush($fh) || (function_exists('fsync') && !@fsync($fh))) {
+            throw new AiQuotaStorageError();
+        }
+        fclose($fh);
+        if (!@rename($tmp, $path)) throw new AiQuotaStorageError();
+    } finally {
+        if (is_resource($fh)) fclose($fh);
+        if (is_file($tmp)) @unlink($tmp);
+    }
+}
+
+function ai_quota_transaction(callable $callback) {
+    // Lock a stable inode, since replacing the JSON file changes its inode.
+    $fh = @fopen(ai_quota_state_dir().'/ledger.lock', 'c+');
+    if (!$fh) throw new AiQuotaStorageError();
+    try {
+        if (!flock($fh, LOCK_EX)) throw new AiQuotaStorageError();
+        $state = ai_quota_default_state();
+        $path = ai_quota_state_dir().'/quota-'.str_replace('-', '', $state['day']).'.json';
+        clearstatcache(true, $path);
+        $exists = file_exists($path);
+        if ($exists) {
+            $data = json_decode((string)@file_get_contents($path), true);
+            if (($data['day'] ?? null) !== $state['day'] || ($data['version'] ?? null) !== 1
+                || !is_int($data['global']['used_units'] ?? null) || !is_int($data['global']['requests'] ?? null)
+                || !is_array($data['licenses'] ?? null) || !is_array($data['providers'] ?? null)) {
+                throw new AiQuotaStorageError();
+            }
+            $state = $data;
+        }
+        $before = $state;
         $result = $callback($state);
-        rewind($fh);
-        ftruncate($fh, 0);
-        fwrite($fh, json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-        fflush($fh);
-        @chmod($path, 0600);
-        flock($fh, LOCK_UN);
+        if (!$exists || $before !== $state) ai_quota_write($path, $state);
         return $result;
     } finally { fclose($fh); }
+}
+
+// Serialize lock-file creation and deletion only. Never hold the directory guard during network I/O.
+function ai_quota_singleflight(string $key, callable $run): ?array {
+    $dir = ai_quota_state_dir();
+    $path = $dir.'/flight-'.hash('sha256', $key).'.lock';
+    $guard = @fopen($dir.'/flight.lock', 'c+');
+    if (!$guard) throw new AiQuotaStorageError();
+    try {
+        if (!flock($guard, LOCK_EX)) throw new AiQuotaStorageError();
+        $fh = @fopen($path, 'c+');
+        if (!$fh) throw new AiQuotaStorageError();
+        if (!flock($fh, LOCK_EX | LOCK_NB, $busy)) {
+            fclose($fh);
+            if (!$busy) throw new AiQuotaStorageError();
+            return null;
+        }
+        flock($guard, LOCK_UN);
+        try { return $run(); }
+        finally {
+            if (flock($guard, LOCK_EX)) {
+                fclose($fh);
+                @unlink($path);
+            } else fclose($fh);
+        }
+    } finally { fclose($guard); }
 }
 function ai_quota_prune_inflight(array &$license): void {
     $now = time();
@@ -145,7 +196,7 @@ function ai_quota_release_request(array $reservation, bool $success, int $estima
     ai_quota_transaction(function (&$state) use ($reservation, $success, $estimatedTokens) {
         $hash = (string)$reservation['license_hash'];
         $license = is_array($state['licenses'][$hash] ?? null) ? $state['licenses'][$hash] : null;
-        if (!$license) return null;
+        if (!$license || !isset($license['inflight'][(string)$reservation['id']])) return null;
         unset($license['inflight'][(string)$reservation['id']]);
         if (!$success) {
             $units = max(0, (int)($reservation['units'] ?? 0));
@@ -202,9 +253,12 @@ function ai_quota_provider_reserve_attempt(string $provider, string $tier, int $
         $p['used_units'] = (int)$p['used_units'] + $units;
         $p['requests'] = (int)$p['requests'] + 1;
         $p['estimated_tokens'] = (int)$p['estimated_tokens'] + max(0,$estimatedTokens);
+        $id = bin2hex(random_bytes(16));
+        $p['pending'][$id] = time();
+        foreach ($p['pending'] as $key => $ts) if ($ts < time() - 600) unset($p['pending'][$key]);
         $p['last_attempt_at'] = time();
         $state['providers'][$provider] = $p;
-        return ['ok'=>true,'provider'=>$provider,'units'=>$units,'estimated_tokens'=>max(0,$estimatedTokens)];
+        return ['ok'=>true,'provider'=>$provider,'id'=>$id,'units'=>$units,'estimated_tokens'=>max(0,$estimatedTokens)];
     });
 }
 function ai_quota_provider_refund_attempt(array $attempt): void {
@@ -212,7 +266,8 @@ function ai_quota_provider_refund_attempt(array $attempt): void {
     ai_quota_transaction(function (&$state) use ($attempt) {
         $provider = (string)$attempt['provider'];
         $p = is_array($state['providers'][$provider] ?? null) ? $state['providers'][$provider] : null;
-        if (!$p) return null;
+        if (!$p || !isset($p['pending'][$attempt['id'] ?? ''])) return null;
+        unset($p['pending'][$attempt['id']]);
         $p['used_units'] = max(0, (int)$p['used_units'] - max(0,(int)$attempt['units']));
         $p['requests'] = max(0, (int)$p['requests'] - 1);
         $p['estimated_tokens'] = max(0, (int)$p['estimated_tokens'] - max(0,(int)$attempt['estimated_tokens']));
@@ -272,8 +327,8 @@ function ai_quota_cache_put(string $licenseHash, string $mode, string $prompt, a
         'tier'=>(string)($result['tier'] ?? 'fast'),
         'json'=>is_array($result['json'] ?? null) ? $result['json'] : [],
     ];
-    @file_put_contents($path, json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
-    @chmod($path,0600);
+    try { ai_quota_write($path, $payload); }
+    catch (AiQuotaStorageError $e) { error_log('AI response cache unavailable'); }
 }
 function ai_quota_state_snapshot(): array {
     return ai_quota_transaction(function (&$state) {
