@@ -239,10 +239,28 @@ final class EntitlementV2
         $deviceUuid = self::requiredUuid($request, 'device_uuid');
         $appVersion = self::optionalString($request, 'app_version', 50);
 
+        // Match seat mutations: license first, then the individual activation.
+        // Build the entitlement before releasing either row lock.
         $pdo = Database::pdo();
-        $licenseStmt = $pdo->prepare('SELECT * FROM licenses WHERE license_key = ? LIMIT 1');
-        $licenseStmt->execute([$licenseKey]);
-        $license = $licenseStmt->fetch();
+        $pdo->beginTransaction();
+        try {
+            $result = self::validateLocked($pdo, $licenseKey, $hwid, $storeUuid, $deviceUuid, $appVersion, $ip);
+            if ($result['ok'] ?? false) {
+                $pdo->commit();
+            } else {
+                $pdo->rollBack();
+            }
+            return $result;
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    private static function validateLocked(PDO $pdo, string $licenseKey, string $hwid, string $storeUuid,
+        string $deviceUuid, ?string $appVersion, ?string $ip): array
+    {
+        $license = self::findLicenseForUpdate($licenseKey);
         if (!$license) return self::failure('invalid', 'Invalid license key.');
         if (($license['status'] ?? '') !== 'active') return self::failure((string) $license['status'], 'This license is not active.');
         if (self::isExpired($license)) return self::failure('expired', 'This license has expired.');
@@ -250,8 +268,9 @@ final class EntitlementV2
             return self::failure('store_mismatch', 'Store identity does not match this license.');
         }
 
+        $lock = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' FOR UPDATE' : '';
         $stmt = $pdo->prepare(
-            'SELECT * FROM license_activations WHERE license_id = ? AND hwid = ? LIMIT 1'
+            'SELECT * FROM license_activations WHERE license_id = ? AND hwid = ? LIMIT 1' . $lock
         );
         $stmt->execute([(int) $license['id'], $hwid]);
         $activation = $stmt->fetch();
@@ -262,8 +281,11 @@ final class EntitlementV2
             return self::failure('device_identity_mismatch', 'Device identity does not match this activation.');
         }
 
+        if (!empty($activation['store_uuid']) && strtolower((string)$activation['store_uuid']) !== $storeUuid) {
+            return self::failure('store_mismatch', 'Activation belongs to another store.');
+        }
         // Upgrade an old v1 activation in place without consuming another seat.
-        if (empty($activation['device_uuid'])) {
+        if (empty($activation['device_uuid']) || empty($activation['store_uuid'])) {
             $collision = $pdo->prepare('SELECT id FROM license_activations WHERE device_uuid = ? AND id <> ? LIMIT 1');
             $collision->execute([$deviceUuid, (int) $activation['id']]);
             if ($collision->fetch()) return self::failure('device_identity_conflict', 'This device identity is already bound elsewhere.');
