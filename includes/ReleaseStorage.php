@@ -143,8 +143,25 @@ final class ReleaseStorage
 
             $bundleName = 'hercule-pos-update-' . $safeVersion . '.zip';
             $bundleDest = $staging . DIRECTORY_SEPARATOR . $bundleName;
-            if (!@copy($tmp, $bundleDest)) {
+            // Only consume the fast uploader's disposable merge file. Original
+            // chunks stay available for a retry until the release is committed.
+            $sessionDir = dirname($tmp);
+            $fastMerge = basename($tmp) === 'bundle.part'
+                && preg_match('/^upload-[a-f0-9]{32}$/D', basename($sessionDir))
+                && dirname($sessionDir) === $base . DIRECTORY_SEPARATOR . '.admin-uploads-fast'
+                && !is_link($sessionDir) && !is_link($tmp);
+            if ($fastMerge) {
+                $zip->close();
+                $zip = null;
+                if (!@rename($tmp, $bundleDest)) {
+                    throw new RuntimeException('Could not move verified bundle into release staging. Check storage permissions and quota.');
+                }
+            } elseif (!@copy($tmp, $bundleDest)) {
                 throw new RuntimeException('Could not archive the uploaded update bundle.');
+            }
+            clearstatcache(true, $bundleDest);
+            if (filesize($bundleDest) !== $size) {
+                throw new RuntimeException('Incomplete release archive. Check storage quota.');
             }
             $bundleSha256 = hash_file('sha256', $bundleDest);
             if (!is_string($bundleSha256) || strlen($bundleSha256) !== 64) {
@@ -170,7 +187,7 @@ final class ReleaseStorage
                 'bundle_sha256' => $bundleSha256,
             ];
         } finally {
-            $zip->close();
+            $zip?->close();
             if ($staging !== null && is_dir($staging)) {
                 self::removeTree($staging);
             }
@@ -281,7 +298,7 @@ final class ReleaseStorage
             if ($copied === false || $copied !== $expectedSize) {
                 throw new InvalidArgumentException('Update bundle artifact size does not match manifest.');
             }
-            fflush($out);
+            if (!fflush($out)) throw new RuntimeException('Could not flush extracted release artifact.');
         } finally {
             fclose($in);
             fclose($out);

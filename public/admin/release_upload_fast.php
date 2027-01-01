@@ -40,11 +40,11 @@ function fast_upload_root(): string
 
 function fast_upload_remove_tree(string $dir): void
 {
-    if (!is_dir($dir)) return;
+    if (!is_dir($dir) || is_link($dir)) return;
     foreach (scandir($dir) ?: [] as $item) {
         if ($item === '.' || $item === '..') continue;
         $path = $dir . DIRECTORY_SEPARATOR . $item;
-        if (is_dir($path)) fast_upload_remove_tree($path); else @unlink($path);
+        if (!is_link($path) && is_dir($path)) fast_upload_remove_tree($path); else @unlink($path);
     }
     @rmdir($dir);
 }
@@ -55,8 +55,16 @@ function fast_upload_cleanup(): void
     $now = time();
     foreach (glob($root . DIRECTORY_SEPARATOR . 'upload-*', GLOB_ONLYDIR) ?: [] as $dir) {
         $mtime = @filemtime($dir) ?: 0;
-        if ($mtime > 0 && ($now - $mtime) <= HERCULE_FAST_UPLOAD_TTL) continue;
+        if (!$mtime || ($now - $mtime) <= HERCULE_FAST_UPLOAD_TTL || is_link($dir)
+            || !preg_match('/^upload-[a-f0-9]{32}$/D', basename($dir))) continue;
+        $lock = @fopen($dir . DIRECTORY_SEPARATOR . 'finish.lock', 'c+');
+        if (!$lock) continue;
+        if (!flock($lock, LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+            continue;
+        }
         fast_upload_remove_tree($dir);
+        fclose($lock);
     }
 }
 
@@ -164,7 +172,7 @@ function fast_upload_begin(): never
         'upload_id' => $id,
         'chunk_size' => $chunkSize,
         'total_chunks' => $meta['total_chunks'],
-        'parallelism' => 6,
+        'parallelism' => 3,
         'max_bytes' => ReleaseStorage::maxUploadBytes(),
     ]);
 }
@@ -216,13 +224,13 @@ function fast_upload_chunk(): never
 
     try {
         $written = stream_copy_to_stream($in, $out, $expectedBytes + 1);
-        fflush($out);
+        $flushed = fflush($out);
     } finally {
         fclose($in);
         fclose($out);
     }
 
-    if ($written !== $expectedBytes || (int)filesize($tmp) !== $expectedBytes) {
+    if (!$flushed || $written !== $expectedBytes || (int)filesize($tmp) !== $expectedBytes) {
         @unlink($tmp);
         fast_upload_reply(false, 'Server did not receive the complete upload chunk.', ['expected_bytes' => $expectedBytes, 'received_bytes' => (int)$written], 400);
     }
@@ -275,12 +283,17 @@ function fast_upload_finish(): never
         fast_upload_reply(false, 'Release verification is already running. Wait a moment and retry.', ['retryable_finish' => true], 409);
     }
 
+    $phase = 'prepare';
     $merged = fast_upload_dir($id) . DIRECTORY_SEPARATOR . 'bundle.part';
     try {
         $meta = fast_upload_read_meta($id);
+        if (($meta['status'] ?? '') === 'completed') {
+            fast_upload_reply(true, $meta['completion_message'], ['release' => $meta['result']]);
+        }
         $meta['status'] = 'verifying';
         fast_upload_write_meta($id, $meta);
 
+        $phase = 'merge';
         $out = @fopen($merged, 'wb');
         if (!is_resource($out)) throw new RuntimeException('Could not create merged update bundle.');
         try {
@@ -288,15 +301,17 @@ function fast_upload_finish(): never
                 $in = @fopen(fast_upload_chunk_path($id, $i), 'rb');
                 if (!is_resource($in)) throw new RuntimeException('A required upload chunk disappeared during merge.');
                 try {
-                    if (stream_copy_to_stream($in, $out) === false) throw new RuntimeException('Could not merge upload chunks.');
+                    $expected = min($chunkSize, $total - ($i * $chunkSize));
+                    if (stream_copy_to_stream($in, $out) !== $expected) throw new RuntimeException('Could not merge upload chunks.');
                 } finally {
                     fclose($in);
                 }
             }
-            fflush($out);
+            if (!fflush($out)) throw new RuntimeException('Storage flush failed. Check quota.');
         } finally {
             fclose($out);
         }
+        clearstatcache(true, $merged);
         if (!is_file($merged) || (int)filesize($merged) !== $total) throw new RuntimeException('Merged update bundle size is invalid.');
 
         $upload = ['error' => UPLOAD_ERR_OK, 'tmp_name' => $merged, 'name' => (string)$meta['name'], 'size' => $total, 'type' => 'application/zip'];
@@ -310,7 +325,9 @@ function fast_upload_finish(): never
             'is_published' => !empty($_POST['is_published']) ? 1 : 0,
         ];
 
+        $phase = 'import';
         $result = ReleaseManager::createFromBundle($upload, $releaseData, Auth::currentUsername() ?? 'admin');
+        $phase = 'audit';
         AuditLog::adminAction(
             'release_bundle_uploaded',
             (int)$result['id'],
@@ -326,11 +343,22 @@ function fast_upload_finish(): never
         for ($i = 0; $i < $totalChunks; $i++) @unlink(fast_upload_chunk_path($id, $i));
         fast_upload_reply(true, $message, ['release' => $result]);
     } catch (Throwable $e) {
+        // Log the failure before the browser cancels and removes this session.
+        // Never record submitted filenames, credentials, SQL or exception text.
+        $reason = match (true) {
+            $e instanceof PDOException => 'database',
+            (bool)preg_match('/no space left|disk quota exceeded|errno=28/i', $e->getMessage()) => 'out_of_space',
+            $e instanceof InvalidArgumentException => 'validation',
+            default => 'runtime',
+        };
+        error_log(sprintf('Hercule upload failed phase=%s reason=%s source=%s:%d bytes=%d',
+            $phase, $reason, basename($e->getFile()), $e->getLine(), $total));
+        // Reclaim incomplete merged data even when there is no room for metadata.
+        @unlink($merged);
         $meta = fast_upload_read_meta($id);
         $meta['status'] = 'uploading';
         $meta['verify_error'] = $e->getMessage();
         fast_upload_write_meta($id, $meta);
-        @unlink($merged);
         fast_upload_reply(false, $e->getMessage(), ['retryable_finish' => true], 400);
     } finally {
         flock($lock, LOCK_UN);
@@ -342,6 +370,10 @@ function fast_upload_cancel(): never
 {
     $id = fast_upload_id((string)($_POST['upload_id'] ?? ''));
     fast_upload_read_meta($id);
+    $lock = @fopen(fast_upload_dir($id) . DIRECTORY_SEPARATOR . 'finish.lock', 'c+');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+        fast_upload_reply(false, 'Verification is still running.', [], 409);
+    }
     fast_upload_remove_tree(fast_upload_dir($id));
     fast_upload_reply(true, 'Temporary upload removed.');
 }
